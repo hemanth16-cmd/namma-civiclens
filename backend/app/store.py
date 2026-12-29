@@ -33,12 +33,19 @@ from .claims import hash_claim_code, hash_upload_token, new_claim_code, new_publ
 from . import duplicates as dup
 from . import geo
 from . import lifecycle as lc
+from . import ledger
+from . import evidence_integrity as ei
+from . import wards as wd
 from .lifecycle import RuleViolation
 
 logger = logging.getLogger("civiclens.store")
 
 MAX_ID_ATTEMPTS = 5
 SCHEMA_VERSION = 7
+# Numbered versions that other branches shipped before named migrations: main's version 8 (AI analysis) and
+# feature/core-platform-development's version 8 (duplicate detection). A database at one of these numbers is
+# fully supported: its objects are adopted by the matching named migration and its number is left as it is.
+LEGACY_SCHEMA_VERSIONS = (8,)
 DEFAULT_UPLOAD_TOKEN_TTL = timedelta(hours=1)
 
 INITIAL_STATUS = "Submitted"
@@ -882,17 +889,728 @@ ALTER TABLE complaints ADD COLUMN owned_at TEXT;
 CREATE INDEX complaints_by_owner ON complaints (owner_resident_pk, pk);
 """
 
+WARD_ZONE_OPERATIONS_SQLITE = """
+-- Ward/zone operations: the e-Aasthi zone and ward master list (seeded by `python -m app.staff wards seed`),
+-- supervisor geographic scope, complaint → ward with an append-only history, and multi-ward allocations.
+-- boundary_geojson is NULL until an official boundary file is imported; without it a complaint's ward
+-- stays 'unverified' (never guessed from the address or neighbourhood text).
+CREATE TABLE zones (
+    pk            INTEGER PRIMARY KEY,
+    zone_number   INTEGER NOT NULL UNIQUE,
+    name          TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+    active        INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    testing       INTEGER NOT NULL DEFAULT 0 CHECK (testing IN (0, 1)),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE TABLE wards (
+    pk                   INTEGER PRIMARY KEY,
+    ward_number          INTEGER NOT NULL UNIQUE,
+    name                 TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+    zone_pk              INTEGER NOT NULL REFERENCES zones(pk),
+    active               INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    testing              INTEGER NOT NULL DEFAULT 0 CHECK (testing IN (0, 1)),
+    boundary_geojson     TEXT,
+    boundary_source      TEXT,
+    boundary_updated_at  TEXT,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+CREATE INDEX wards_by_zone ON wards (zone_pk);
+CREATE TABLE staff_geographic_scope (
+    pk          INTEGER PRIMARY KEY,
+    staff_pk    INTEGER NOT NULL REFERENCES staff_accounts(pk),
+    scope_type  TEXT NOT NULL CHECK (scope_type IN ('city', 'zone', 'ward')),
+    zone_pk     INTEGER REFERENCES zones(pk),
+    ward_pk     INTEGER REFERENCES wards(pk),
+    created_at  TEXT NOT NULL,
+    CHECK ((scope_type = 'city' AND zone_pk IS NULL AND ward_pk IS NULL)
+        OR (scope_type = 'zone' AND zone_pk IS NOT NULL AND ward_pk IS NULL)
+        OR (scope_type = 'ward' AND ward_pk IS NOT NULL AND zone_pk IS NULL))
+);
+CREATE UNIQUE INDEX staff_geographic_scope_unique ON staff_geographic_scope (staff_pk, scope_type, COALESCE(zone_pk, 0), COALESCE(ward_pk, 0));
+
+ALTER TABLE complaints ADD COLUMN ward_pk INTEGER REFERENCES wards(pk);
+ALTER TABLE complaints ADD COLUMN ward_assignment_status TEXT NOT NULL DEFAULT 'unverified' CHECK (ward_assignment_status IN ('auto', 'manual', 'unverified'));
+ALTER TABLE complaints ADD COLUMN priority TEXT CHECK (priority IS NULL OR priority IN ('low', 'normal', 'high', 'urgent'));
+ALTER TABLE complaints ADD COLUMN due_at TEXT;
+CREATE INDEX complaints_by_ward ON complaints (ward_pk, status);
+
+-- Every ward decision for a complaint: automatic, manual or unverified, with the GPS it was based on.
+CREATE TABLE ward_assignment_history (
+    pk              INTEGER PRIMARY KEY,
+    history_id      TEXT NOT NULL UNIQUE,
+    complaint_pk    INTEGER NOT NULL REFERENCES complaints(pk),
+    from_ward_pk    INTEGER REFERENCES wards(pk),
+    to_ward_pk      INTEGER REFERENCES wards(pk),
+    method          TEXT NOT NULL CHECK (method IN ('auto', 'manual', 'unverified')),
+    reason          TEXT NOT NULL DEFAULT '',
+    gps_lat         REAL,
+    gps_lng         REAL,
+    actor_staff_pk  INTEGER REFERENCES staff_accounts(pk),
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX ward_assignment_history_by_complaint ON ward_assignment_history (complaint_pk, pk);
+
+-- Multi-ward allocations by a supervisor: one row per complaint per allocation, previous → new.
+CREATE TABLE ward_allocations (
+    pk                      INTEGER PRIMARY KEY,
+    allocation_id           TEXT NOT NULL UNIQUE,
+    batch_id                TEXT NOT NULL,
+    complaint_pk            INTEGER NOT NULL REFERENCES complaints(pk),
+    ward_pk                 INTEGER REFERENCES wards(pk),
+    zone_pk                 INTEGER REFERENCES zones(pk),
+    kind                    TEXT NOT NULL CHECK (kind IN ('allocated', 'reallocated')),
+    from_department_pk      INTEGER REFERENCES departments(pk),
+    to_department_pk        INTEGER NOT NULL REFERENCES departments(pk),
+    from_assignee_staff_pk  INTEGER REFERENCES staff_accounts(pk),
+    to_assignee_staff_pk    INTEGER REFERENCES staff_accounts(pk),
+    from_priority           TEXT,
+    to_priority             TEXT NOT NULL CHECK (to_priority IN ('low', 'normal', 'high', 'urgent')),
+    from_due_at             TEXT,
+    to_due_at               TEXT,
+    from_status             TEXT NOT NULL,
+    to_status               TEXT NOT NULL,
+    reason                  TEXT NOT NULL,
+    note                    TEXT NOT NULL DEFAULT '',
+    actor_staff_pk          INTEGER NOT NULL REFERENCES staff_accounts(pk),
+    created_at              TEXT NOT NULL
+);
+CREATE INDEX ward_allocations_by_complaint ON ward_allocations (complaint_pk, pk);
+CREATE INDEX ward_allocations_by_batch ON ward_allocations (batch_id);
+CREATE TRIGGER ward_assignment_history_no_update BEFORE UPDATE ON ward_assignment_history BEGIN SELECT RAISE(ABORT, 'ward_assignment_history is append-only'); END;
+CREATE TRIGGER ward_assignment_history_no_delete BEFORE DELETE ON ward_assignment_history BEGIN SELECT RAISE(ABORT, 'ward_assignment_history is append-only'); END;
+CREATE TRIGGER ward_allocations_no_update BEFORE UPDATE ON ward_allocations BEGIN SELECT RAISE(ABORT, 'ward_allocations is append-only'); END;
+CREATE TRIGGER ward_allocations_no_delete BEFORE DELETE ON ward_allocations BEGIN SELECT RAISE(ABORT, 'ward_allocations is append-only'); END;
+"""
+
+WARD_ZONE_OPERATIONS_POSTGRES = """
+-- PostgreSQL: the same tables, columns and indexes as WARD_ZONE_OPERATIONS_SQLITE.
+CREATE TABLE zones (
+    pk            BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    zone_number   INTEGER NOT NULL UNIQUE,
+    name          TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+    active        INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    testing       INTEGER NOT NULL DEFAULT 0 CHECK (testing IN (0, 1)),
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+CREATE TABLE wards (
+    pk                   BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    ward_number          INTEGER NOT NULL UNIQUE,
+    name                 TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+    zone_pk              BIGINT NOT NULL REFERENCES zones(pk),
+    active               INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    testing              INTEGER NOT NULL DEFAULT 0 CHECK (testing IN (0, 1)),
+    boundary_geojson     TEXT,
+    boundary_source      TEXT,
+    boundary_updated_at  TEXT,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+CREATE INDEX wards_by_zone ON wards (zone_pk);
+CREATE TABLE staff_geographic_scope (
+    pk          BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    staff_pk    BIGINT NOT NULL REFERENCES staff_accounts(pk),
+    scope_type  TEXT NOT NULL CHECK (scope_type IN ('city', 'zone', 'ward')),
+    zone_pk     BIGINT REFERENCES zones(pk),
+    ward_pk     BIGINT REFERENCES wards(pk),
+    created_at  TEXT NOT NULL,
+    CHECK ((scope_type = 'city' AND zone_pk IS NULL AND ward_pk IS NULL)
+        OR (scope_type = 'zone' AND zone_pk IS NOT NULL AND ward_pk IS NULL)
+        OR (scope_type = 'ward' AND ward_pk IS NOT NULL AND zone_pk IS NULL))
+);
+CREATE UNIQUE INDEX staff_geographic_scope_unique ON staff_geographic_scope (staff_pk, scope_type, COALESCE(zone_pk, 0), COALESCE(ward_pk, 0));
+
+ALTER TABLE complaints ADD COLUMN ward_pk BIGINT REFERENCES wards(pk);
+ALTER TABLE complaints ADD COLUMN ward_assignment_status TEXT NOT NULL DEFAULT 'unverified' CHECK (ward_assignment_status IN ('auto', 'manual', 'unverified'));
+ALTER TABLE complaints ADD COLUMN priority TEXT CHECK (priority IS NULL OR priority IN ('low', 'normal', 'high', 'urgent'));
+ALTER TABLE complaints ADD COLUMN due_at TEXT;
+CREATE INDEX complaints_by_ward ON complaints (ward_pk, status);
+
+-- Every ward decision for a complaint: automatic, manual or unverified, with the GPS it was based on.
+CREATE TABLE ward_assignment_history (
+    pk              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    history_id      TEXT NOT NULL UNIQUE,
+    complaint_pk    BIGINT NOT NULL REFERENCES complaints(pk),
+    from_ward_pk    BIGINT REFERENCES wards(pk),
+    to_ward_pk      BIGINT REFERENCES wards(pk),
+    method          TEXT NOT NULL CHECK (method IN ('auto', 'manual', 'unverified')),
+    reason          TEXT NOT NULL DEFAULT '',
+    gps_lat         DOUBLE PRECISION,
+    gps_lng         DOUBLE PRECISION,
+    actor_staff_pk  BIGINT REFERENCES staff_accounts(pk),
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX ward_assignment_history_by_complaint ON ward_assignment_history (complaint_pk, pk);
+
+-- Multi-ward allocations by a supervisor: one row per complaint per allocation, previous → new.
+CREATE TABLE ward_allocations (
+    pk                      BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    allocation_id           TEXT NOT NULL UNIQUE,
+    batch_id                TEXT NOT NULL,
+    complaint_pk            BIGINT NOT NULL REFERENCES complaints(pk),
+    ward_pk                 BIGINT REFERENCES wards(pk),
+    zone_pk                 BIGINT REFERENCES zones(pk),
+    kind                    TEXT NOT NULL CHECK (kind IN ('allocated', 'reallocated')),
+    from_department_pk      BIGINT REFERENCES departments(pk),
+    to_department_pk        BIGINT NOT NULL REFERENCES departments(pk),
+    from_assignee_staff_pk  BIGINT REFERENCES staff_accounts(pk),
+    to_assignee_staff_pk    BIGINT REFERENCES staff_accounts(pk),
+    from_priority           TEXT,
+    to_priority             TEXT NOT NULL CHECK (to_priority IN ('low', 'normal', 'high', 'urgent')),
+    from_due_at             TEXT,
+    to_due_at               TEXT,
+    from_status             TEXT NOT NULL,
+    to_status               TEXT NOT NULL,
+    reason                  TEXT NOT NULL,
+    note                    TEXT NOT NULL DEFAULT '',
+    actor_staff_pk          BIGINT NOT NULL REFERENCES staff_accounts(pk),
+    created_at              TEXT NOT NULL
+);
+CREATE INDEX ward_allocations_by_complaint ON ward_allocations (complaint_pk, pk);
+CREATE INDEX ward_allocations_by_batch ON ward_allocations (batch_id);
+CREATE TRIGGER ward_assignment_history_append_only BEFORE UPDATE OR DELETE ON ward_assignment_history FOR EACH ROW EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER ward_assignment_history_no_truncate BEFORE TRUNCATE ON ward_assignment_history FOR EACH STATEMENT EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER ward_allocations_append_only BEFORE UPDATE OR DELETE ON ward_allocations FOR EACH ROW EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER ward_allocations_no_truncate BEFORE TRUNCATE ON ward_allocations FOR EACH STATEMENT EXECUTE FUNCTION civiclens_append_only();
+"""
+
+# AI-assisted analysis (app/ai). Shipped on main as numbered MIGRATIONS[8]; now a named migration so it
+# coexists with duplicate_detection (core-platform's own version 8). A database that ran main's version 8
+# already has these tables and adopts the feature without re-running it (docs/MIGRATION_RECONCILIATION.md).
+AI_ANALYSIS_SQLITE = """
+-- AI-assisted analysis (app/ai, docs/ARCHITECTURE.md "AI analysis"). Everything here is a suggestion for
+-- staff: nothing in these tables changes a complaint's status or citizen verification. JSON columns are
+-- TEXT here and JSONB on PostgreSQL.
+
+-- One row per (evidence file, detector). The UNIQUE key makes scheduling idempotent: a retry re-runs
+-- the same row instead of adding another.
+CREATE TABLE ai_inferences (
+    pk                 INTEGER PRIMARY KEY,
+    inference_id       TEXT NOT NULL UNIQUE,
+    complaint_pk       INTEGER NOT NULL REFERENCES complaints(pk),
+    evidence_pk        INTEGER NOT NULL REFERENCES evidence(pk),
+    detector           TEXT NOT NULL,
+    provider           TEXT NOT NULL,
+    mechanism          TEXT NOT NULL CHECK (mechanism IN ('model', 'workflow')),
+    model_id           TEXT NOT NULL,
+    model_version      TEXT,
+    class_prompt       TEXT,
+    state              TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'completed', 'failed', 'skipped')),
+    original_class     TEXT,
+    detected_category  TEXT,
+    top_confidence     REAL CHECK (top_confidence IS NULL OR (top_confidence >= 0 AND top_confidence <= 1)),
+    detection_count    INTEGER NOT NULL DEFAULT 0,
+    predictions        TEXT NOT NULL DEFAULT '[]',
+    confidence_meta    TEXT NOT NULL DEFAULT '{}',
+    image_width        INTEGER,
+    image_height       INTEGER,
+    error_code         TEXT,
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL,
+    started_at         TEXT,
+    completed_at       TEXT,
+    updated_at         TEXT NOT NULL,
+    UNIQUE (evidence_pk, detector)
+);
+CREATE INDEX ai_inferences_by_complaint ON ai_inferences (complaint_pk, pk);
+CREATE INDEX ai_inferences_by_state ON ai_inferences (state, updated_at);
+
+-- Before/after comparison of one original and one repair photo. The AI suggestion (suggested_outcome,
+-- verification_confidence) is kept apart from the human review (review_status), and both are apart from
+-- the complaint's administrative status.
+CREATE TABLE repair_assessments (
+    pk                       INTEGER PRIMARY KEY,
+    assessment_id            TEXT NOT NULL UNIQUE,
+    complaint_pk             INTEGER NOT NULL REFERENCES complaints(pk),
+    work_order_pk            INTEGER REFERENCES work_orders(pk),
+    original_evidence_pk     INTEGER NOT NULL REFERENCES evidence(pk),
+    repair_evidence_pk       INTEGER NOT NULL REFERENCES evidence(pk),
+    state                    TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'completed', 'failed')),
+    suggested_outcome        TEXT CHECK (suggested_outcome IS NULL OR suggested_outcome IN ('likely_repaired', 'damage_visible', 'inconclusive')),
+    verification_confidence  REAL CHECK (verification_confidence IS NULL OR (verification_confidence >= 0 AND verification_confidence <= 1)),
+    location_check           TEXT CHECK (location_check IS NULL OR location_check IN ('match', 'mismatch', 'unverified')),
+    gps_distance_m           REAL,
+    details                  TEXT NOT NULL DEFAULT '{}',
+    error_code               TEXT,
+    attempts                 INTEGER NOT NULL DEFAULT 0,
+    requested_by_staff_pk    INTEGER REFERENCES staff_accounts(pk),
+    review_status            TEXT NOT NULL DEFAULT 'pending_review' CHECK (review_status IN ('pending_review', 'approved', 'rejected')),
+    reviewer_staff_pk        INTEGER REFERENCES staff_accounts(pk),
+    review_note              TEXT NOT NULL DEFAULT '',
+    reviewed_at              TEXT,
+    created_at               TEXT NOT NULL,
+    completed_at             TEXT,
+    updated_at               TEXT NOT NULL,
+    UNIQUE (original_evidence_pk, repair_evidence_pk)
+);
+CREATE INDEX repair_assessments_by_complaint ON repair_assessments (complaint_pk, pk);
+
+-- Which inference results an assessment compared.
+CREATE TABLE repair_assessment_inferences (
+    pk             INTEGER PRIMARY KEY,
+    assessment_pk  INTEGER NOT NULL REFERENCES repair_assessments(pk),
+    inference_pk   INTEGER NOT NULL REFERENCES ai_inferences(pk),
+    phase          TEXT NOT NULL CHECK (phase IN ('original', 'repair')),
+    UNIQUE (assessment_pk, inference_pk)
+);
+"""
+
+AI_ANALYSIS_POSTGRES = """
+-- AI-assisted analysis (app/ai): the same tables as SQLite MIGRATIONS[8], with JSONB for JSON columns.
+
+-- One row per (evidence file, detector). The UNIQUE key makes scheduling idempotent: a retry re-runs
+-- the same row instead of adding another.
+CREATE TABLE ai_inferences (
+    pk                 BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    inference_id       TEXT NOT NULL UNIQUE,
+    complaint_pk       BIGINT NOT NULL REFERENCES complaints(pk),
+    evidence_pk        BIGINT NOT NULL REFERENCES evidence(pk),
+    detector           TEXT NOT NULL,
+    provider           TEXT NOT NULL,
+    mechanism          TEXT NOT NULL CHECK (mechanism IN ('model', 'workflow')),
+    model_id           TEXT NOT NULL,
+    model_version      TEXT,
+    class_prompt       TEXT,
+    state              TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'completed', 'failed', 'skipped')),
+    original_class     TEXT,
+    detected_category  TEXT,
+    top_confidence     REAL CHECK (top_confidence IS NULL OR (top_confidence >= 0 AND top_confidence <= 1)),
+    detection_count    INTEGER NOT NULL DEFAULT 0,
+    predictions        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    confidence_meta    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    image_width        INTEGER,
+    image_height       INTEGER,
+    error_code         TEXT,
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL,
+    started_at         TEXT,
+    completed_at       TEXT,
+    updated_at         TEXT NOT NULL,
+    UNIQUE (evidence_pk, detector)
+);
+CREATE INDEX ai_inferences_by_complaint ON ai_inferences (complaint_pk, pk);
+CREATE INDEX ai_inferences_by_state ON ai_inferences (state, updated_at);
+
+-- Before/after comparison of one original and one repair photo. The AI suggestion (suggested_outcome,
+-- verification_confidence) is kept apart from the human review (review_status), and both are apart from
+-- the complaint's administrative status.
+CREATE TABLE repair_assessments (
+    pk                       BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    assessment_id            TEXT NOT NULL UNIQUE,
+    complaint_pk             BIGINT NOT NULL REFERENCES complaints(pk),
+    work_order_pk            BIGINT REFERENCES work_orders(pk),
+    original_evidence_pk     BIGINT NOT NULL REFERENCES evidence(pk),
+    repair_evidence_pk       BIGINT NOT NULL REFERENCES evidence(pk),
+    state                    TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'running', 'completed', 'failed')),
+    suggested_outcome        TEXT CHECK (suggested_outcome IS NULL OR suggested_outcome IN ('likely_repaired', 'damage_visible', 'inconclusive')),
+    verification_confidence  REAL CHECK (verification_confidence IS NULL OR (verification_confidence >= 0 AND verification_confidence <= 1)),
+    location_check           TEXT CHECK (location_check IS NULL OR location_check IN ('match', 'mismatch', 'unverified')),
+    gps_distance_m           REAL,
+    details                  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_code               TEXT,
+    attempts                 INTEGER NOT NULL DEFAULT 0,
+    requested_by_staff_pk    BIGINT REFERENCES staff_accounts(pk),
+    review_status            TEXT NOT NULL DEFAULT 'pending_review' CHECK (review_status IN ('pending_review', 'approved', 'rejected')),
+    reviewer_staff_pk        BIGINT REFERENCES staff_accounts(pk),
+    review_note              TEXT NOT NULL DEFAULT '',
+    reviewed_at              TEXT,
+    created_at               TEXT NOT NULL,
+    completed_at             TEXT,
+    updated_at               TEXT NOT NULL,
+    UNIQUE (original_evidence_pk, repair_evidence_pk)
+);
+CREATE INDEX repair_assessments_by_complaint ON repair_assessments (complaint_pk, pk);
+
+-- Which inference results an assessment compared.
+CREATE TABLE repair_assessment_inferences (
+    pk             BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    assessment_pk  BIGINT NOT NULL REFERENCES repair_assessments(pk),
+    inference_pk   BIGINT NOT NULL REFERENCES ai_inferences(pk),
+    phase          TEXT NOT NULL CHECK (phase IN ('original', 'repair')),
+    UNIQUE (assessment_pk, inference_pk)
+);
+"""
+
+
+REPAIR_EVIDENCE_GEOTAGGING_SQLITE = """
+-- Repair evidence geotagging: store capture coordinates and fix metadata for each repair photo.
+ALTER TABLE evidence ADD COLUMN gps_lat REAL;
+ALTER TABLE evidence ADD COLUMN gps_lng REAL;
+ALTER TABLE evidence ADD COLUMN gps_accuracy REAL;
+ALTER TABLE evidence ADD COLUMN gps_source TEXT;
+ALTER TABLE evidence ADD COLUMN gps_source_type TEXT CHECK (gps_source_type IS NULL OR gps_source_type IN ('gps', 'network', 'manual', 'unverified'));
+ALTER TABLE evidence ADD COLUMN gps_timestamp TEXT;
+ALTER TABLE evidence ADD COLUMN gps_address TEXT;
+"""
+
+REPAIR_EVIDENCE_GEOTAGGING_POSTGRES = """
+-- Repair evidence geotagging: store capture coordinates and fix metadata for each repair photo.
+ALTER TABLE evidence ADD COLUMN gps_lat DOUBLE PRECISION;
+ALTER TABLE evidence ADD COLUMN gps_lng DOUBLE PRECISION;
+ALTER TABLE evidence ADD COLUMN gps_accuracy DOUBLE PRECISION;
+ALTER TABLE evidence ADD COLUMN gps_source TEXT;
+ALTER TABLE evidence ADD COLUMN gps_source_type TEXT CHECK (gps_source_type IS NULL OR gps_source_type IN ('gps', 'network', 'manual', 'unverified'));
+ALTER TABLE evidence ADD COLUMN gps_timestamp TEXT;
+ALTER TABLE evidence ADD COLUMN gps_address TEXT;
+"""
+
+# Proof-loop closure rounds (Task 1): append-only resolution rounds, frozen repair-evidence
+# snapshots per round, and an append-only event stream covering closure claims, citizen responses,
+# disputes (with reason codes), supervisor dispute decisions, silence-based provisional closures,
+# and future Level 2/3 neighbourhood/inspection records.
+PROOF_LOOP_ROUNDS_SQLITE = """
+CREATE TABLE resolution_rounds (
+    pk                          INTEGER PRIMARY KEY,
+    round_id                    TEXT NOT NULL UNIQUE,
+    complaint_pk                INTEGER NOT NULL REFERENCES complaints(pk),
+    round_number                INTEGER NOT NULL CHECK (round_number >= 1),
+    verification_level          INTEGER NOT NULL DEFAULT 1 CHECK (verification_level IN (1, 2, 3)),
+    claimed_by_staff_pk         INTEGER NOT NULL REFERENCES staff_accounts(pk),
+    claim_explanation           TEXT NOT NULL DEFAULT '',
+    claimed_at                  TEXT NOT NULL,
+    confirmation_window_ends_at TEXT,
+    UNIQUE (complaint_pk, round_number)
+);
+CREATE INDEX resolution_rounds_by_complaint ON resolution_rounds (complaint_pk, round_number);
+
+CREATE TABLE resolution_round_evidence (
+    pk           INTEGER PRIMARY KEY,
+    round_pk     INTEGER NOT NULL REFERENCES resolution_rounds(pk),
+    evidence_pk  INTEGER NOT NULL REFERENCES evidence(pk),
+    evidence_id  TEXT NOT NULL,
+    sha256       TEXT NOT NULL CHECK (length(sha256) = 64),
+    role         TEXT NOT NULL CHECK (role IN ('repair')),
+    UNIQUE (round_pk, evidence_pk)
+);
+CREATE INDEX resolution_round_evidence_by_round ON resolution_round_evidence (round_pk, pk);
+
+CREATE TABLE resolution_events (
+    pk              INTEGER PRIMARY KEY,
+    event_id        TEXT NOT NULL UNIQUE,
+    complaint_pk    INTEGER NOT NULL REFERENCES complaints(pk),
+    round_pk        INTEGER REFERENCES resolution_rounds(pk),
+    event_type      TEXT NOT NULL CHECK (event_type IN (
+                        'closure_claimed', 'citizen_confirmed', 'citizen_cannot_confirm',
+                        'citizen_disputed', 'dispute_upheld', 'dispute_rejected',
+                        'provisionally_closed_unverified', 'reopened',
+                        'neighbourhood_confirmation', 'inspection_recorded')),
+    actor_type      TEXT NOT NULL CHECK (actor_type IN ('staff', 'citizen', 'neighbour', 'inspector', 'system')),
+    actor_staff_pk  INTEGER REFERENCES staff_accounts(pk),
+    reason_code     TEXT CHECK (reason_code IS NULL OR reason_code IN (
+                        'still_unresolved', 'incorrect_repair', 'wrong_location',
+                        'issue_returned', 'insufficient_evidence')),
+    note            TEXT NOT NULL DEFAULT '',
+    details         TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX resolution_events_by_complaint ON resolution_events (complaint_pk, pk);
+CREATE INDEX resolution_events_by_round ON resolution_events (round_pk, pk);
+
+CREATE TRIGGER resolution_rounds_no_update BEFORE UPDATE ON resolution_rounds BEGIN SELECT RAISE(ABORT, 'resolution_rounds is append-only'); END;
+CREATE TRIGGER resolution_rounds_no_delete BEFORE DELETE ON resolution_rounds BEGIN SELECT RAISE(ABORT, 'resolution_rounds is append-only'); END;
+CREATE TRIGGER resolution_round_evidence_no_update BEFORE UPDATE ON resolution_round_evidence BEGIN SELECT RAISE(ABORT, 'resolution_round_evidence is append-only'); END;
+CREATE TRIGGER resolution_round_evidence_no_delete BEFORE DELETE ON resolution_round_evidence BEGIN SELECT RAISE(ABORT, 'resolution_round_evidence is append-only'); END;
+CREATE TRIGGER resolution_events_no_update BEFORE UPDATE ON resolution_events BEGIN SELECT RAISE(ABORT, 'resolution_events is append-only'); END;
+CREATE TRIGGER resolution_events_no_delete BEFORE DELETE ON resolution_events BEGIN SELECT RAISE(ABORT, 'resolution_events is append-only'); END;
+"""
+
+PROOF_LOOP_ROUNDS_POSTGRES = """
+CREATE TABLE resolution_rounds (
+    pk                          BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    round_id                    TEXT NOT NULL UNIQUE,
+    complaint_pk                BIGINT NOT NULL REFERENCES complaints(pk),
+    round_number                INTEGER NOT NULL CHECK (round_number >= 1),
+    verification_level          INTEGER NOT NULL DEFAULT 1 CHECK (verification_level IN (1, 2, 3)),
+    claimed_by_staff_pk         BIGINT NOT NULL REFERENCES staff_accounts(pk),
+    claim_explanation           TEXT NOT NULL DEFAULT '',
+    claimed_at                  TEXT NOT NULL,
+    confirmation_window_ends_at TEXT,
+    UNIQUE (complaint_pk, round_number)
+);
+CREATE INDEX resolution_rounds_by_complaint ON resolution_rounds (complaint_pk, round_number);
+
+CREATE TABLE resolution_round_evidence (
+    pk           BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    round_pk     BIGINT NOT NULL REFERENCES resolution_rounds(pk),
+    evidence_pk  BIGINT NOT NULL REFERENCES evidence(pk),
+    evidence_id  TEXT NOT NULL,
+    sha256       TEXT NOT NULL CHECK (length(sha256) = 64),
+    role         TEXT NOT NULL CHECK (role IN ('repair')),
+    UNIQUE (round_pk, evidence_pk)
+);
+CREATE INDEX resolution_round_evidence_by_round ON resolution_round_evidence (round_pk, pk);
+
+CREATE TABLE resolution_events (
+    pk              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    event_id        TEXT NOT NULL UNIQUE,
+    complaint_pk    BIGINT NOT NULL REFERENCES complaints(pk),
+    round_pk        BIGINT REFERENCES resolution_rounds(pk),
+    event_type      TEXT NOT NULL CHECK (event_type IN (
+                        'closure_claimed', 'citizen_confirmed', 'citizen_cannot_confirm',
+                        'citizen_disputed', 'dispute_upheld', 'dispute_rejected',
+                        'provisionally_closed_unverified', 'reopened',
+                        'neighbourhood_confirmation', 'inspection_recorded')),
+    actor_type      TEXT NOT NULL CHECK (actor_type IN ('staff', 'citizen', 'neighbour', 'inspector', 'system')),
+    actor_staff_pk  BIGINT REFERENCES staff_accounts(pk),
+    reason_code     TEXT CHECK (reason_code IS NULL OR reason_code IN (
+                        'still_unresolved', 'incorrect_repair', 'wrong_location',
+                        'issue_returned', 'insufficient_evidence')),
+    note            TEXT NOT NULL DEFAULT '',
+    details         TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX resolution_events_by_complaint ON resolution_events (complaint_pk, pk);
+CREATE INDEX resolution_events_by_round ON resolution_events (round_pk, pk);
+
+CREATE TRIGGER resolution_rounds_append_only BEFORE UPDATE OR DELETE ON resolution_rounds FOR EACH ROW EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER resolution_rounds_no_truncate BEFORE TRUNCATE ON resolution_rounds FOR EACH STATEMENT EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER resolution_round_evidence_append_only BEFORE UPDATE OR DELETE ON resolution_round_evidence FOR EACH ROW EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER resolution_round_evidence_no_truncate BEFORE TRUNCATE ON resolution_round_evidence FOR EACH STATEMENT EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER resolution_events_append_only BEFORE UPDATE OR DELETE ON resolution_events FOR EACH ROW EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER resolution_events_no_truncate BEFORE TRUNCATE ON resolution_events FOR EACH STATEMENT EXECUTE FUNCTION civiclens_append_only();
+"""
+
+CONFIRMATION_WINDOW = timedelta(days=7)
+
+# Task 2: append-only SHA-256 hash chain on the existing resolution_events table (no parallel ledger).
+# Pre-existing Task 1 rows keep hash_version=NULL honestly — hashes are never backfilled onto old history.
+PROOF_LOOP_HASH_CHAIN_SQLITE = """
+CREATE TABLE resolution_events_new (
+    pk              INTEGER PRIMARY KEY,
+    event_id        TEXT NOT NULL UNIQUE,
+    complaint_pk    INTEGER NOT NULL REFERENCES complaints(pk),
+    round_pk        INTEGER REFERENCES resolution_rounds(pk),
+    event_type      TEXT NOT NULL CHECK (event_type IN (
+                        'submitted', 'assigned', 'evidence_added', 'status_changed',
+                        'closure_claimed', 'citizen_confirmed', 'citizen_cannot_confirm',
+                        'citizen_disputed', 'dispute_upheld', 'dispute_rejected',
+                        'provisionally_closed_unverified', 'reopened', 'verified',
+                        'neighbourhood_confirmation', 'inspection_recorded',
+                        'legacy_history_boundary')),
+    actor_type      TEXT NOT NULL CHECK (actor_type IN ('staff', 'citizen', 'neighbour', 'inspector', 'system')),
+    actor_staff_pk  INTEGER REFERENCES staff_accounts(pk),
+    reason_code     TEXT CHECK (reason_code IS NULL OR reason_code IN (
+                        'still_unresolved', 'incorrect_repair', 'wrong_location',
+                        'issue_returned', 'insufficient_evidence')),
+    note            TEXT NOT NULL DEFAULT '',
+    details         TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    seq             INTEGER CHECK (seq IS NULL OR seq >= 1),
+    prev_hash       TEXT CHECK (prev_hash IS NULL OR length(prev_hash) = 64),
+    event_hash      TEXT CHECK (event_hash IS NULL OR length(event_hash) = 64),
+    hash_version    INTEGER,
+    payload_json    TEXT
+);
+INSERT INTO resolution_events_new (pk, event_id, complaint_pk, round_pk, event_type, actor_type,
+    actor_staff_pk, reason_code, note, details, created_at)
+SELECT pk, event_id, complaint_pk, round_pk, event_type, actor_type,
+    actor_staff_pk, reason_code, note, details, created_at
+FROM resolution_events;
+DROP TABLE resolution_events;
+ALTER TABLE resolution_events_new RENAME TO resolution_events;
+CREATE INDEX resolution_events_by_complaint ON resolution_events (complaint_pk, pk);
+CREATE INDEX resolution_events_by_round ON resolution_events (round_pk, pk);
+CREATE UNIQUE INDEX resolution_events_chain_seq ON resolution_events (complaint_pk, seq) WHERE seq IS NOT NULL;
+CREATE TRIGGER resolution_events_no_update BEFORE UPDATE ON resolution_events BEGIN SELECT RAISE(ABORT, 'resolution_events is append-only'); END;
+CREATE TRIGGER resolution_events_no_delete BEFORE DELETE ON resolution_events BEGIN SELECT RAISE(ABORT, 'resolution_events is append-only'); END;
+"""
+
+PROOF_LOOP_HASH_CHAIN_POSTGRES = """
+ALTER TABLE resolution_events DROP CONSTRAINT IF EXISTS resolution_events_event_type_check;
+ALTER TABLE resolution_events ADD CONSTRAINT resolution_events_event_type_check CHECK (event_type IN (
+    'submitted', 'assigned', 'evidence_added', 'status_changed',
+    'closure_claimed', 'citizen_confirmed', 'citizen_cannot_confirm',
+    'citizen_disputed', 'dispute_upheld', 'dispute_rejected',
+    'provisionally_closed_unverified', 'reopened', 'verified',
+    'neighbourhood_confirmation', 'inspection_recorded',
+    'legacy_history_boundary'));
+ALTER TABLE resolution_events ADD COLUMN IF NOT EXISTS seq INTEGER CHECK (seq IS NULL OR seq >= 1);
+ALTER TABLE resolution_events ADD COLUMN IF NOT EXISTS prev_hash TEXT CHECK (prev_hash IS NULL OR length(prev_hash) = 64);
+ALTER TABLE resolution_events ADD COLUMN IF NOT EXISTS event_hash TEXT CHECK (event_hash IS NULL OR length(event_hash) = 64);
+ALTER TABLE resolution_events ADD COLUMN IF NOT EXISTS hash_version INTEGER;
+ALTER TABLE resolution_events ADD COLUMN IF NOT EXISTS payload_json TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS resolution_events_chain_seq ON resolution_events (complaint_pk, seq) WHERE seq IS NOT NULL;
+"""
+
+# Task 3: Evidence Integrity Score (preliminary checks, perceptual hashes, append-only assessments
+# and supervisor flag acknowledgements). Preserves all Task 1 and Task 2 tables and triggers.
+EVIDENCE_INTEGRITY_SQLITE = """
+ALTER TABLE evidence ADD COLUMN phash TEXT;
+ALTER TABLE evidence ADD COLUMN phash_prefix TEXT;
+CREATE INDEX evidence_by_phash_prefix ON evidence (phash_prefix);
+CREATE INDEX evidence_by_sha256 ON evidence (sha256);
+
+CREATE TABLE evidence_integrity_assessments (
+    pk                    INTEGER PRIMARY KEY,
+    assessment_id         TEXT NOT NULL UNIQUE,
+    complaint_pk          INTEGER NOT NULL REFERENCES complaints(pk),
+    evidence_pk           INTEGER NOT NULL REFERENCES evidence(pk),
+    evidence_id           TEXT NOT NULL,
+    round_pk              INTEGER REFERENCES resolution_rounds(pk),
+    round_number          INTEGER,
+    event_id              TEXT,
+    algorithm_version     TEXT NOT NULL,
+    outcome               TEXT NOT NULL CHECK (outcome IN (
+                              'passes_preliminary_checks', 'request_better_evidence',
+                              'flagged_for_human_inspection', 'not_assessed_video')),
+    overall_score         REAL,
+    checks_json           TEXT NOT NULL,
+    thresholds_json       TEXT NOT NULL,
+    citizen_summary_json  TEXT NOT NULL,
+    has_inspection_flag   INTEGER NOT NULL DEFAULT 0 CHECK (has_inspection_flag IN (0, 1)),
+    flag_reasons_json     TEXT NOT NULL DEFAULT '[]',
+    assessed_at           TEXT NOT NULL
+);
+CREATE INDEX ei_assessments_by_complaint ON evidence_integrity_assessments (complaint_pk, pk);
+CREATE INDEX ei_assessments_by_evidence ON evidence_integrity_assessments (evidence_pk, pk);
+CREATE TRIGGER ei_assessments_no_update BEFORE UPDATE ON evidence_integrity_assessments BEGIN SELECT RAISE(ABORT, 'evidence_integrity_assessments is append-only'); END;
+CREATE TRIGGER ei_assessments_no_delete BEFORE DELETE ON evidence_integrity_assessments BEGIN SELECT RAISE(ABORT, 'evidence_integrity_assessments is append-only'); END;
+
+CREATE TABLE evidence_integrity_acknowledgements (
+    pk              INTEGER PRIMARY KEY,
+    ack_id          TEXT NOT NULL UNIQUE,
+    assessment_pk   INTEGER NOT NULL REFERENCES evidence_integrity_assessments(pk),
+    assessment_id   TEXT NOT NULL,
+    complaint_pk    INTEGER NOT NULL REFERENCES complaints(pk),
+    evidence_id     TEXT NOT NULL,
+    round_pk        INTEGER REFERENCES resolution_rounds(pk),
+    round_number    INTEGER,
+    staff_pk        INTEGER NOT NULL REFERENCES staff_accounts(pk),
+    note            TEXT NOT NULL,
+    event_id        TEXT,
+    acknowledged_at TEXT NOT NULL
+);
+CREATE INDEX ei_acks_by_complaint ON evidence_integrity_acknowledgements (complaint_pk, pk);
+CREATE INDEX ei_acks_by_assessment ON evidence_integrity_acknowledgements (assessment_pk, pk);
+CREATE TRIGGER ei_acks_no_update BEFORE UPDATE ON evidence_integrity_acknowledgements BEGIN SELECT RAISE(ABORT, 'evidence_integrity_acknowledgements is append-only'); END;
+CREATE TRIGGER ei_acks_no_delete BEFORE DELETE ON evidence_integrity_acknowledgements BEGIN SELECT RAISE(ABORT, 'evidence_integrity_acknowledgements is append-only'); END;
+
+CREATE TABLE resolution_events_t3 (
+    pk              INTEGER PRIMARY KEY,
+    event_id        TEXT NOT NULL UNIQUE,
+    complaint_pk    INTEGER NOT NULL REFERENCES complaints(pk),
+    round_pk        INTEGER REFERENCES resolution_rounds(pk),
+    event_type      TEXT NOT NULL CHECK (event_type IN (
+                        'submitted', 'assigned', 'evidence_added', 'status_changed',
+                        'closure_claimed', 'citizen_confirmed', 'citizen_cannot_confirm',
+                        'citizen_disputed', 'dispute_upheld', 'dispute_rejected',
+                        'provisionally_closed_unverified', 'reopened', 'verified',
+                        'neighbourhood_confirmation', 'inspection_recorded',
+                        'evidence_integrity_checked', 'integrity_flag_acknowledged',
+                        'legacy_history_boundary')),
+    actor_type      TEXT NOT NULL CHECK (actor_type IN ('staff', 'citizen', 'neighbour', 'inspector', 'system')),
+    actor_staff_pk  INTEGER REFERENCES staff_accounts(pk),
+    reason_code     TEXT CHECK (reason_code IS NULL OR reason_code IN (
+                        'still_unresolved', 'incorrect_repair', 'wrong_location',
+                        'issue_returned', 'insufficient_evidence')),
+    note            TEXT NOT NULL DEFAULT '',
+    details         TEXT NOT NULL DEFAULT '{}',
+    created_at      TEXT NOT NULL,
+    seq             INTEGER CHECK (seq IS NULL OR seq >= 1),
+    prev_hash       TEXT CHECK (prev_hash IS NULL OR length(prev_hash) = 64),
+    event_hash      TEXT CHECK (event_hash IS NULL OR length(event_hash) = 64),
+    hash_version    INTEGER,
+    payload_json    TEXT
+);
+INSERT INTO resolution_events_t3 (pk, event_id, complaint_pk, round_pk, event_type, actor_type,
+    actor_staff_pk, reason_code, note, details, created_at, seq, prev_hash, event_hash, hash_version, payload_json)
+SELECT pk, event_id, complaint_pk, round_pk, event_type, actor_type,
+    actor_staff_pk, reason_code, note, details, created_at, seq, prev_hash, event_hash, hash_version, payload_json
+FROM resolution_events;
+DROP TABLE resolution_events;
+ALTER TABLE resolution_events_t3 RENAME TO resolution_events;
+CREATE INDEX resolution_events_by_complaint ON resolution_events (complaint_pk, pk);
+CREATE INDEX resolution_events_by_round ON resolution_events (round_pk, pk);
+CREATE UNIQUE INDEX resolution_events_chain_seq ON resolution_events (complaint_pk, seq) WHERE seq IS NOT NULL;
+CREATE TRIGGER resolution_events_no_update BEFORE UPDATE ON resolution_events BEGIN SELECT RAISE(ABORT, 'resolution_events is append-only'); END;
+CREATE TRIGGER resolution_events_no_delete BEFORE DELETE ON resolution_events BEGIN SELECT RAISE(ABORT, 'resolution_events is append-only'); END;
+"""
+
+EVIDENCE_INTEGRITY_POSTGRES = """
+ALTER TABLE evidence ADD COLUMN IF NOT EXISTS phash TEXT;
+ALTER TABLE evidence ADD COLUMN IF NOT EXISTS phash_prefix TEXT;
+CREATE INDEX IF NOT EXISTS evidence_by_phash_prefix ON evidence (phash_prefix);
+CREATE INDEX IF NOT EXISTS evidence_by_sha256 ON evidence (sha256);
+
+CREATE TABLE evidence_integrity_assessments (
+    pk                    BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    assessment_id         TEXT NOT NULL UNIQUE,
+    complaint_pk          BIGINT NOT NULL REFERENCES complaints(pk),
+    evidence_pk           BIGINT NOT NULL REFERENCES evidence(pk),
+    evidence_id           TEXT NOT NULL,
+    round_pk              BIGINT REFERENCES resolution_rounds(pk),
+    round_number          INTEGER,
+    event_id              TEXT,
+    algorithm_version     TEXT NOT NULL,
+    outcome               TEXT NOT NULL CHECK (outcome IN (
+                              'passes_preliminary_checks', 'request_better_evidence',
+                              'flagged_for_human_inspection', 'not_assessed_video')),
+    overall_score         DOUBLE PRECISION,
+    checks_json           TEXT NOT NULL,
+    thresholds_json       TEXT NOT NULL,
+    citizen_summary_json  TEXT NOT NULL,
+    has_inspection_flag   INTEGER NOT NULL DEFAULT 0 CHECK (has_inspection_flag IN (0, 1)),
+    flag_reasons_json     TEXT NOT NULL DEFAULT '[]',
+    assessed_at           TEXT NOT NULL
+);
+CREATE INDEX ei_assessments_by_complaint ON evidence_integrity_assessments (complaint_pk, pk);
+CREATE INDEX ei_assessments_by_evidence ON evidence_integrity_assessments (evidence_pk, pk);
+CREATE TRIGGER ei_assessments_append_only BEFORE UPDATE OR DELETE ON evidence_integrity_assessments FOR EACH ROW EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER ei_assessments_no_truncate BEFORE TRUNCATE ON evidence_integrity_assessments FOR EACH STATEMENT EXECUTE FUNCTION civiclens_append_only();
+
+CREATE TABLE evidence_integrity_acknowledgements (
+    pk              BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    ack_id          TEXT NOT NULL UNIQUE,
+    assessment_pk   BIGINT NOT NULL REFERENCES evidence_integrity_assessments(pk),
+    assessment_id   TEXT NOT NULL,
+    complaint_pk    BIGINT NOT NULL REFERENCES complaints(pk),
+    evidence_id     TEXT NOT NULL,
+    round_pk        BIGINT REFERENCES resolution_rounds(pk),
+    round_number    INTEGER,
+    staff_pk        BIGINT NOT NULL REFERENCES staff_accounts(pk),
+    note            TEXT NOT NULL,
+    event_id        TEXT,
+    acknowledged_at TEXT NOT NULL
+);
+CREATE INDEX ei_acks_by_complaint ON evidence_integrity_acknowledgements (complaint_pk, pk);
+CREATE INDEX ei_acks_by_assessment ON evidence_integrity_acknowledgements (assessment_pk, pk);
+CREATE TRIGGER ei_acks_append_only BEFORE UPDATE OR DELETE ON evidence_integrity_acknowledgements FOR EACH ROW EXECUTE FUNCTION civiclens_append_only();
+CREATE TRIGGER ei_acks_no_truncate BEFORE TRUNCATE ON evidence_integrity_acknowledgements FOR EACH STATEMENT EXECUTE FUNCTION civiclens_append_only();
+
+ALTER TABLE resolution_events DROP CONSTRAINT IF EXISTS resolution_events_event_type_check;
+ALTER TABLE resolution_events ADD CONSTRAINT resolution_events_event_type_check CHECK (event_type IN (
+    'submitted', 'assigned', 'evidence_added', 'status_changed',
+    'closure_claimed', 'citizen_confirmed', 'citizen_cannot_confirm',
+    'citizen_disputed', 'dispute_upheld', 'dispute_rejected',
+    'provisionally_closed_unverified', 'reopened', 'verified',
+    'neighbourhood_confirmation', 'inspection_recorded',
+    'evidence_integrity_checked', 'integrity_flag_acknowledged',
+    'legacy_history_boundary'));
+"""
+
 FEATURES: tuple[Feature, ...] = (
     Feature("duplicate_detection", DUPLICATE_DETECTION_SQLITE, DUPLICATE_DETECTION_POSTGRES, adopt_if="complaint_merges"),
     Feature("resident_accounts", RESIDENT_ACCOUNTS_SQLITE, RESIDENT_ACCOUNTS_POSTGRES),
+    Feature("ward_zone_operations", WARD_ZONE_OPERATIONS_SQLITE, WARD_ZONE_OPERATIONS_POSTGRES),
+    Feature("ai_analysis", AI_ANALYSIS_SQLITE, AI_ANALYSIS_POSTGRES, adopt_if="ai_inferences"),
+    Feature("repair_evidence_geotagging", REPAIR_EVIDENCE_GEOTAGGING_SQLITE, REPAIR_EVIDENCE_GEOTAGGING_POSTGRES),
+    Feature("proof_loop_rounds", PROOF_LOOP_ROUNDS_SQLITE, PROOF_LOOP_ROUNDS_POSTGRES),
+    Feature("proof_loop_hash_chain", PROOF_LOOP_HASH_CHAIN_SQLITE, PROOF_LOOP_HASH_CHAIN_POSTGRES),
+    Feature("evidence_integrity", EVIDENCE_INTEGRITY_SQLITE, EVIDENCE_INTEGRITY_POSTGRES),
 )
 
-TABLES = ("staff_accounts", "departments", "staff_departments", "resident_accounts",
+TABLES = ("staff_accounts", "departments", "staff_departments", "resident_accounts", "zones", "wards", "staff_geographic_scope",
           "complaints", "complaint_timeline", "verification_log", "evidence", "idempotency_keys",
           "staff_sessions", "evidence_access_log",
           "notification_recipients", "notification_follows", "push_subscriptions", "notifications",
           "complaint_assignments", "staff_notes", "work_orders", "work_order_events", "work_order_evidence", "audit_log",
-          "resident_sessions", "resident_preferences", "complaint_merges", "duplicate_dismissals")
+          "resident_sessions", "resident_preferences", "complaint_merges", "duplicate_dismissals",
+          "ward_assignment_history", "ward_allocations",
+          "ai_inferences", "repair_assessments", "repair_assessment_inferences",
+          "resolution_rounds", "resolution_round_evidence", "resolution_events",
+          "evidence_integrity_assessments", "evidence_integrity_acknowledgements")
 
 CREATE_SCOPE = "create_complaint"
 DEFAULT_REPLAY_WINDOW = timedelta(hours=24)
@@ -944,12 +1662,31 @@ def _notification_dict(row) -> dict:
 
 
 def _evidence_dict(row) -> dict:
-    return {
+    d = {
         "evidenceId": row["evidence_id"], "complaintPk": row["complaint_pk"], "role": row["role"],
         "storageKey": row["storage_key"], "mediaType": row["media_type"], "contentType": row["content_type"],
         "byteSize": row["byte_size"], "sha256": row["sha256"], "capturedAt": row["captured_at"],
         "uploadedAt": row["uploaded_at"], "storageBackend": row["storage_backend"],
     }
+    has_gps = False
+    try:
+        if row["gps_lat"] is not None and row["gps_lng"] is not None:
+            has_gps = True
+    except (IndexError, KeyError):
+        pass
+    if has_gps:
+        d["gps"] = {
+            "lat": float(row["gps_lat"]),
+            "lng": float(row["gps_lng"]),
+            "accuracy": float(row["gps_accuracy"]) if row["gps_accuracy"] is not None else None,
+            "source": row["gps_source"],
+            "sourceType": row["gps_source_type"] or "gps",
+            "timestamp": row["gps_timestamp"],
+            "address": row["gps_address"],
+        }
+    else:
+        d["gps"] = None
+    return d
 
 
 class StoreError(Exception):
@@ -977,6 +1714,9 @@ class ComplaintStore:
         self.db_path = self.db.path if isinstance(self.db, SQLiteDatabase) else None
         self._new_id = id_factory
         self.upload_token_ttl = upload_token_ttl
+        self._has_wards = False
+        self._has_ledger = False
+        self._has_integrity = False
 
     @property
     def backend(self) -> str:
@@ -1058,12 +1798,18 @@ class ComplaintStore:
                 for _ in range(MAX_ID_ATTEMPTS):
                     public_id = self._new_id()
                     try:
-                        with conn.transaction():  # one transaction: commit on success, roll back on any error
+                        with conn.transaction(immediate=True):  # one transaction: commit on success, roll back on any error
                             complaint_pk = conn.insert(insert_sql, (public_id, *row.values()))
                             conn.execute(
                                 "INSERT INTO complaint_timeline (complaint_pk, status, text, date) VALUES (?, ?, ?, ?)",
                                 (complaint_pk, INITIAL_STATUS, "Report received by the Namma CivicLens API.", now),
                             )
+                            self._initial_ward(conn, complaint_pk, gps["lat"], gps["lng"], now)
+                            if self._ledger_enabled(conn):
+                                self._resolution_event(
+                                    conn, complaint_pk, None, "submitted", "citizen", None, now,
+                                    details={"toStatus": INITIAL_STATUS, "mediaType": data["mediaType"]},
+                                )
                             if idempotency:
                                 conn.execute(
                                     "INSERT INTO idempotency_keys (scope, key_hash, fingerprint, complaint_pk, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1208,7 +1954,9 @@ class ComplaintStore:
         try:
             with closing(self._connect()) as conn:
                 try:
-                    with conn.transaction():
+                    with conn.transaction(immediate=True):
+                        # Lock the complaint row first so concurrent evidence/lifecycle writes serialize on the hash chain.
+                        conn.execute("SELECT pk FROM complaints WHERE pk = ?" + self.db.for_update, (complaint_pk,)).fetchone()
                         conn.execute(
                             "INSERT INTO evidence (evidence_id, complaint_pk, role, storage_key, media_type, content_type, "
                             "byte_size, sha256, captured_at, uploaded_at, storage_backend) VALUES (?, ?, 'original', ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1218,6 +1966,12 @@ class ComplaintStore:
                         )
                         conn.execute("UPDATE complaints SET credentials_used_at = COALESCE(credentials_used_at, ?) WHERE pk = ?",
                                      (meta["uploadedAt"], complaint_pk))
+                        if self._ledger_enabled(conn):
+                            self._resolution_event(
+                                conn, complaint_pk, None, "evidence_added", "citizen", None, meta["uploadedAt"],
+                                details={"evidenceId": meta["evidenceId"], "evidenceRole": "original",
+                                         "mediaType": meta["mediaType"], "evidenceSha256": meta["sha256"]},
+                            )
                 except INTEGRITY_ERRORS:
                     existing = conn.execute("SELECT * FROM evidence WHERE complaint_pk = ? AND role = 'original'", (complaint_pk,)).fetchone()
                     if existing is None:
@@ -1402,8 +2156,12 @@ class ComplaintStore:
                 out = []
                 for r in rows:
                     record = self._load(conn, r["public_id"])
-                    has_evidence = conn.execute("SELECT 1 FROM evidence WHERE complaint_pk = ? AND role = 'original'", (r["pk"],)).fetchone()
-                    out.append({**record, "ownedVia": r["owned_via"], "ownedAt": r["owned_at"], "hasEvidence": has_evidence is not None})
+                    evidence = self._owner_evidence(conn, r["pk"])
+                    case = self._case(conn, r["public_id"])
+                    out.append({**record, "ownedVia": r["owned_via"], "ownedAt": r["owned_at"],
+                                "hasEvidence": any(e["role"] == "original" for e in evidence), "evidence": evidence,
+                                "witnessSummary": self._proof_summary(conn, case),
+                                "resolutionRounds": self._resolution_rounds(conn, r["pk"], include_staff=False)})
                 return out, int(total)
         except DB_ERRORS as exc:
             raise StoreError("Resident complaints could not be read") from exc
@@ -1416,10 +2174,40 @@ class ComplaintStore:
                                    (public_id, resident_pk)).fetchone()
                 if row is None:
                     return None
-                has_evidence = conn.execute("SELECT 1 FROM evidence WHERE complaint_pk = ? AND role = 'original'", (row["pk"],)).fetchone()
-                return {**self._load(conn, public_id), "ownedVia": row["owned_via"], "ownedAt": row["owned_at"], "hasEvidence": has_evidence is not None}
+                evidence = self._owner_evidence(conn, row["pk"])
+                case = self._case(conn, public_id)
+                return {**self._load(conn, public_id), "ownedVia": row["owned_via"], "ownedAt": row["owned_at"],
+                        "hasEvidence": any(e["role"] == "original" for e in evidence), "evidence": evidence,
+                        "witnessSummary": self._proof_summary(conn, case),
+                        "resolutionRounds": self._resolution_rounds(conn, row["pk"], include_staff=False),
+                        "integritySummary": self._citizen_integrity_summary(conn, row["pk"])}
         except DB_ERRORS as exc:
             raise StoreError("Complaint could not be read") from exc
+
+    @staticmethod
+    def _owner_evidence(conn, complaint_pk: int) -> list[dict]:
+        """Evidence metadata an owner may see for their own complaint: the file they reported (role
+        'original') and after-repair photos staff attached (role 'repair'), oldest first. Never the
+        storage key, storage backend or uploader; files are fetched through resident_evidence()."""
+        rows = conn.execute(
+            "SELECT evidence_id, role, media_type, content_type, byte_size, captured_at, uploaded_at FROM evidence "
+            "WHERE complaint_pk = ? ORDER BY CASE role WHEN 'original' THEN 0 ELSE 1 END, pk", (complaint_pk,)).fetchall()
+        return [{"evidenceId": r["evidence_id"], "role": r["role"], "mediaType": r["media_type"], "contentType": r["content_type"],
+                 "byteSize": r["byte_size"], "capturedAt": r["captured_at"], "uploadedAt": r["uploaded_at"]} for r in rows]
+
+    def resident_evidence(self, resident_pk: int, public_id: str, evidence_id: str) -> dict | None:
+        """One evidence file's metadata (with pk and storage key, for streaming) only if it belongs to a
+        complaint this resident owns; None otherwise, so another resident's file is indistinguishable
+        from one that does not exist."""
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT e.* FROM evidence e JOIN complaints c ON c.pk = e.complaint_pk "
+                    "WHERE c.public_id = ? AND c.owner_resident_pk = ? AND e.evidence_id = ?",
+                    (public_id, resident_pk, evidence_id)).fetchone()
+        except DB_ERRORS as exc:
+            raise StoreError("Evidence could not be read") from exc
+        return _evidence_dict(row) | {"pk": row["pk"]} if row else None
 
     def claim_complaint(self, public_id: str, resident: dict, client_ip: str | None = None) -> str:
         """Attach an unowned complaint to `resident`. The caller has ALREADY verified the claim code.
@@ -1894,13 +2682,16 @@ class ComplaintStore:
 
     def _case(self, conn, public_id: str, lock: bool = False) -> dict | None:
         row = conn.execute(
-            "SELECT pk, public_id, status, verification, department, department_pk, assigned_staff_pk, version, merged_into_pk FROM complaints "
+            "SELECT pk, public_id, status, verification, department, department_pk, assigned_staff_pk, version, merged_into_pk, "
+            "ward_pk, ward_assignment_status, priority, due_at, gps_lat, gps_lng FROM complaints "
             "WHERE public_id = ?" + (self.db.for_update if lock else ""), (public_id,)).fetchone()
         if row is None:
             return None
         return {"pk": row["pk"], "id": row["public_id"], "status": row["status"], "verification": row["verification"],
                 "department": row["department"], "departmentPk": row["department_pk"], "assignedStaffPk": row["assigned_staff_pk"],
-                "version": row["version"], "mergedIntoPk": row["merged_into_pk"]}
+                "version": row["version"], "mergedIntoPk": row["merged_into_pk"], "wardPk": row["ward_pk"],
+                "wardStatus": row["ward_assignment_status"], "priority": row["priority"], "dueAt": row["due_at"],
+                "gpsLat": row["gps_lat"], "gpsLng": row["gps_lng"]}
 
     def _locked_case(self, conn, public_id: str) -> dict:
         case = self._case(conn, public_id, lock=True)
@@ -1912,6 +2703,308 @@ class ComplaintStore:
     def _active_work_orders(conn, complaint_pk: int) -> int:
         return conn.execute("SELECT COUNT(*) FROM work_orders WHERE complaint_pk = ? AND status IN ('Open', 'In Progress')",
                             (complaint_pk,)).fetchone()[0]
+
+    @staticmethod
+    def _repair_evidence_rows(conn, complaint_pk: int) -> list:
+        """Only repair photos (never original complaint photos) qualify for the closure gate."""
+        return conn.execute(
+            "SELECT pk, evidence_id, sha256 FROM evidence "
+            "WHERE complaint_pk = ? AND role = 'repair' AND media_type = 'photo' ORDER BY uploaded_at, pk",
+            (complaint_pk,),
+        ).fetchall()
+
+    @staticmethod
+    def _current_round(conn, complaint_pk: int):
+        return conn.execute(
+            "SELECT * FROM resolution_rounds WHERE complaint_pk = ? ORDER BY round_number DESC LIMIT 1",
+            (complaint_pk,),
+        ).fetchone()
+
+    @classmethod
+    def _latest_closure_claimant_pk(cls, conn, complaint_pk: int) -> int | None:
+        """Claimant staff pk of the latest resolution round, with fallback to audit_log for pre-feature rows."""
+        rnd = cls._current_round(conn, complaint_pk)
+        if rnd is not None:
+            return rnd["claimed_by_staff_pk"]
+        rows = conn.execute(
+            "SELECT actor_staff_pk, details FROM audit_log "
+            "WHERE complaint_pk = ? AND action = 'status_changed' AND actor_staff_pk IS NOT NULL ORDER BY pk DESC LIMIT 50",
+            (complaint_pk,),
+        ).fetchall()
+        for r in rows:
+            try:
+                details = json.loads(r["details"])
+            except ValueError:
+                continue
+            if details.get("to") == "Marked Resolved":
+                return r["actor_staff_pk"]
+        return None
+
+    @classmethod
+    def _insert_chained_event(cls, conn, complaint_pk: int, public_id: str, round_pk: int | None,
+                              round_number: int | None, event_type: str, actor_type: str,
+                              actor_staff_pk: int | None, now: str, *, seq: int, prev_hash: str | None,
+                              reason_code: str | None = None, note: str = "", details: dict | None = None) -> tuple[str, str]:
+        event_id = "re_" + secrets.token_urlsafe(12)
+        clean_note = note[:500]
+        details_dict = details or {}
+        details_json = json.dumps(details_dict, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        payload_json, event_hash = ledger.seal_event(
+            event_id=event_id,
+            complaint_id=public_id,
+            seq=seq,
+            prev_hash=prev_hash,
+            event_type=event_type,
+            actor_role=actor_type,
+            round_number=round_number,
+            reason_code=reason_code,
+            note=clean_note,
+            details_json=details_json,
+            details_dict=details_dict,
+            created_at=now,
+        )
+        conn.execute(
+            "INSERT INTO resolution_events (event_id, complaint_pk, round_pk, event_type, actor_type, actor_staff_pk, "
+            "reason_code, note, details, created_at, seq, prev_hash, event_hash, hash_version, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (event_id, complaint_pk, round_pk, event_type, actor_type, actor_staff_pk, reason_code, clean_note,
+             details_json, now, seq, prev_hash, event_hash, ledger.HASH_VERSION, payload_json),
+        )
+        return event_id, event_hash
+
+    @classmethod
+    def _resolution_event(cls, conn, complaint_pk: int, round_pk: int | None, event_type: str, actor_type: str,
+                          actor_staff_pk: int | None, now: str, *, reason_code: str | None = None,
+                          note: str = "", details: dict | None = None) -> str:
+        """Append a SHA-256 hash-chained event inside the caller's locked transaction.
+
+        Caller MUST already hold the complaint write lock (SQLite BEGIN IMMEDIATE or PostgreSQL
+        SELECT ... FOR UPDATE on complaints) so concurrent operations strictly serialize seq/prev_hash.
+        For pre-hash-chain complaints with no hashed events yet, an honest `legacy_history_boundary`
+        genesis event is inserted first instead of fabricating hashes for earlier unhashed history.
+        """
+        public_id = conn.execute("SELECT public_id FROM complaints WHERE pk = ?", (complaint_pk,)).fetchone()[0]
+        head = conn.execute(
+            "SELECT seq, event_hash FROM resolution_events "
+            "WHERE complaint_pk = ? AND hash_version IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            (complaint_pk,),
+        ).fetchone()
+        if head is None:
+            if event_type != "submitted":
+                unhashed_count = int(conn.execute(
+                    "SELECT COUNT(*) FROM resolution_events WHERE complaint_pk = ? AND hash_version IS NULL",
+                    (complaint_pk,),
+                ).fetchone()[0])
+                _, boundary_hash = cls._insert_chained_event(
+                    conn, complaint_pk, public_id, None, None,
+                    "legacy_history_boundary", "system", None, now,
+                    seq=1, prev_hash=None,
+                    details={"unhashedEventCount": unhashed_count, "notice": ledger.LEGACY_NOTICE_TEXT},
+                )
+                seq, prev_hash = 2, boundary_hash
+            else:
+                seq, prev_hash = 1, None
+        else:
+            seq, prev_hash = int(head["seq"]) + 1, head["event_hash"]
+
+        round_number = None
+        if round_pk is not None:
+            rrow = conn.execute("SELECT round_number FROM resolution_rounds WHERE pk = ?", (round_pk,)).fetchone()
+            round_number = int(rrow["round_number"]) if rrow is not None else None
+        event_id, _ = cls._insert_chained_event(
+            conn, complaint_pk, public_id, round_pk, round_number,
+            event_type, actor_type, actor_staff_pk, now,
+            seq=seq, prev_hash=prev_hash,
+            reason_code=reason_code, note=note, details=details,
+        )
+        return event_id
+
+    def verify_complaint_chain(self, public_id: str) -> dict | None:
+        """Public cryptographic verification of a complaint's append-only hash chain (read-only)."""
+        try:
+            with closing(self._connect()) as conn:
+                crow = conn.execute(
+                    "SELECT pk, public_id, status, verification FROM complaints WHERE public_id = ?",
+                    (public_id,),
+                ).fetchone()
+                if crow is None:
+                    return None
+                rows = conn.execute(
+                    "SELECT e.event_id, e.event_type, e.actor_type, e.reason_code, e.note, e.details, "
+                    "e.created_at, e.seq, e.prev_hash, e.event_hash, e.hash_version, e.payload_json, "
+                    "r.round_number "
+                    "FROM resolution_events e "
+                    "LEFT JOIN resolution_rounds r ON r.pk = e.round_pk "
+                    "WHERE e.complaint_pk = ? "
+                    "ORDER BY CASE WHEN e.hash_version IS NULL THEN 0 ELSE 1 END, COALESCE(e.seq, 0), e.pk",
+                    (crow["pk"],),
+                ).fetchall()
+                row_dicts = [dict(r) for r in rows]
+                return ledger.verify_event_chain(
+                    complaint_id=crow["public_id"],
+                    rows=row_dicts,
+                    verified_at=utc_now(),
+                    current_status=crow["status"],
+                    current_verification=crow["verification"],
+                )
+        except DB_ERRORS as exc:
+            raise StoreError("Resolution receipt verification could not be read") from exc
+
+    @classmethod
+    def _open_resolution_round(cls, conn, case: dict, actor: dict, explanation: str, now: str,
+                               repair_rows: list) -> tuple[str, int, list[str]]:
+        """Create a new immutable resolution round, freeze supporting repair evidence IDs, and log closure_claimed."""
+        prev = conn.execute("SELECT COALESCE(MAX(round_number), 0) FROM resolution_rounds WHERE complaint_pk = ?",
+                            (case["pk"],)).fetchone()[0]
+        round_number = int(prev) + 1
+        round_id = "rr_" + secrets.token_urlsafe(12)
+        now_dt = datetime.fromisoformat(now.replace("Z", "+00:00"))
+        window_end = iso(now_dt + CONFIRMATION_WINDOW)
+        round_pk = conn.insert(
+            "INSERT INTO resolution_rounds (round_id, complaint_pk, round_number, verification_level, "
+            "claimed_by_staff_pk, claim_explanation, claimed_at, confirmation_window_ends_at) "
+            "VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+            (round_id, case["pk"], round_number, actor["pk"], explanation[:500], now, window_end),
+        )
+        evidence_ids = []
+        for ev in repair_rows:
+            conn.execute(
+                "INSERT INTO resolution_round_evidence (round_pk, evidence_pk, evidence_id, sha256, role) "
+                "VALUES (?, ?, ?, ?, 'repair')",
+                (round_pk, ev["pk"], ev["evidence_id"], ev["sha256"]),
+            )
+            evidence_ids.append(ev["evidence_id"])
+        cls._resolution_event(
+            conn, case["pk"], round_pk, "closure_claimed", "staff", actor["pk"], now,
+            note=explanation,
+            details={"fromStatus": case["status"], "toStatus": "Marked Resolved", "evidenceIds": evidence_ids},
+        )
+        return round_id, round_number, evidence_ids
+
+    @staticmethod
+    def _resolution_rounds(conn, complaint_pk: int, include_staff: bool = False) -> list[dict]:
+        """Assemble immutable rounds with their frozen evidence references and append-only events.
+        Public projections omit internal IDs, evidence IDs, staff usernames/names and private notes."""
+        round_rows = conn.execute(
+            "SELECT r.*, a.username AS claimant_username, a.display_name AS claimant_name "
+            "FROM resolution_rounds r JOIN staff_accounts a ON a.pk = r.claimed_by_staff_pk "
+            "WHERE r.complaint_pk = ? ORDER BY r.round_number",
+            (complaint_pk,),
+        ).fetchall()
+        out = []
+        for r in round_rows:
+            ev_rows = conn.execute(
+                "SELECT evidence_id FROM resolution_round_evidence WHERE round_pk = ? ORDER BY pk",
+                (r["pk"],),
+            ).fetchall()
+            events = conn.execute(
+                "SELECT e.*, a.username AS actor_username, a.display_name AS actor_name "
+                "FROM resolution_events e LEFT JOIN staff_accounts a ON a.pk = e.actor_staff_pk "
+                "WHERE e.round_pk = ? ORDER BY e.pk",
+                (r["pk"],),
+            ).fetchall()
+            outcome = "awaiting_verification"
+            citizen_response = None
+            dispute_reason_code = None
+            dispute_note = ""
+            disputed_at = None
+            supervisor_decision = None
+            supervisor_reason = None
+            supervisor_decided_by = None
+            decided_at = None
+            neighbourhood_confirmations = 0
+            for e in events:
+                et = e["event_type"]
+                if et == "citizen_confirmed":
+                    citizen_response = "Appears Resolved"
+                    outcome = "verified_resolved"
+                elif et == "citizen_cannot_confirm":
+                    citizen_response = citizen_response or "Cannot Confirm"
+                elif et == "citizen_disputed":
+                    citizen_response = "Still Present"
+                    dispute_reason_code = e["reason_code"]
+                    dispute_note = e["note"]
+                    disputed_at = e["created_at"]
+                    outcome = "disputed"
+                elif et == "dispute_upheld":
+                    supervisor_decision = "uphold"
+                    supervisor_reason = e["note"]
+                    supervisor_decided_by = {"username": e["actor_username"], "displayName": e["actor_name"]} if e["actor_username"] else None
+                    decided_at = e["created_at"]
+                    outcome = "dispute_upheld"
+                elif et == "dispute_rejected":
+                    supervisor_decision = "reject"
+                    supervisor_reason = e["note"]
+                    supervisor_decided_by = {"username": e["actor_username"], "displayName": e["actor_name"]} if e["actor_username"] else None
+                    decided_at = e["created_at"]
+                    outcome = "dispute_rejected"
+                elif et == "provisionally_closed_unverified":
+                    outcome = "provisionally_closed_unverified"
+                elif et == "reopened":
+                    outcome = "reopened"
+                elif et == "neighbourhood_confirmation":
+                    neighbourhood_confirmations += 1
+            base = {
+                "roundNumber": int(r["round_number"]),
+                "verificationLevel": int(r["verification_level"]),
+                "outcome": outcome,
+                "claimedAt": r["claimed_at"],
+                "confirmationWindowEndsAt": r["confirmation_window_ends_at"],
+                "repairEvidenceCount": len(ev_rows),
+                "citizenResponse": citizen_response,
+                "disputeReasonCode": dispute_reason_code,
+                "disputedAt": disputed_at,
+                "supervisorDecision": supervisor_decision,
+                "supervisorReason": supervisor_reason,
+                "decidedAt": decided_at,
+            }
+            if include_staff:
+                base |= {
+                    "roundId": r["round_id"],
+                    "claimedBy": {"username": r["claimant_username"], "displayName": r["claimant_name"]},
+                    "claimExplanation": r["claim_explanation"],
+                    "evidenceIds": [e["evidence_id"] for e in ev_rows],
+                    "disputeNote": dispute_note,
+                    "supervisorDecidedBy": supervisor_decided_by,
+                    "neighbourhoodConfirmations": neighbourhood_confirmations,
+                    "events": [{
+                        "eventId": e["event_id"],
+                        "eventType": e["event_type"],
+                        "actorType": e["actor_type"],
+                        "actor": {"username": e["actor_username"], "displayName": e["actor_name"]} if e["actor_username"] else None,
+                        "reasonCode": e["reason_code"],
+                        "note": e["note"],
+                        "details": json.loads(e["details"]),
+                        "createdAt": e["created_at"],
+                    } for e in events],
+                }
+            out.append(base)
+        return out
+
+    @classmethod
+    def _proof_summary(cls, conn, case: dict, repair_rows: list | None = None) -> dict:
+        rnd = cls._current_round(conn, case["pk"])
+        level = int(rnd["verification_level"]) if rnd is not None else 1
+        if repair_rows is not None:
+            has_repair = len(repair_rows) > 0
+        else:
+            has_repair = len(cls._repair_evidence_rows(conn, case["pk"])) > 0
+        return lc.witness_summary(case, verification_level=level, has_repair_evidence=has_repair)
+
+    def public_proof_view(self, public_id: str) -> dict:
+        """Public-safe proof summary and resolution round summaries (no staff names, no ev_ IDs, no GPS)."""
+        try:
+            with closing(self._connect()) as conn:
+                case = self._case(conn, public_id)
+                if case is None:
+                    return {}
+                return {
+                    "witnessSummary": self._proof_summary(conn, case),
+                    "resolutionRounds": self._resolution_rounds(conn, case["pk"], include_staff=False),
+                    "integritySummary": self._citizen_integrity_summary(conn, case["pk"]),
+                }
+        except DB_ERRORS as exc:
+            raise StoreError("Verification summary could not be read") from exc
 
     @staticmethod
     def _audit(conn, complaint_pk: int | None, actor: dict | None, action: str, details: dict, client_ip: str | None, now: str,
@@ -1939,7 +3032,8 @@ class ComplaintStore:
 
     @staticmethod
     def _touch(conn, complaint_pk: int, now: str, **fields) -> None:
-        allowed = ("status", "verification", "department", "department_pk", "assigned_staff_pk", "merged_into_pk")
+        allowed = ("status", "verification", "department", "department_pk", "assigned_staff_pk", "merged_into_pk",
+                   "ward_pk", "ward_assignment_status", "priority", "due_at")
         sets = [f"{k} = ?" for k in fields if k in allowed]
         if len(sets) != len(fields):
             raise ValueError("unknown complaint column")
@@ -1958,18 +3052,43 @@ class ComplaintStore:
             raise StoreError(f"{what} failed") from exc
 
     def _change_status(self, conn, case: dict, actor: dict | None, to: str, text: str, now: str, client_ip: str | None,
-                       reason: str = "") -> None:
+                       reason: str = "", repair_rows: list | None = None, record_event: bool = True) -> None:
         """Apply an already validated status change: status, public timeline, verification round, audit."""
+        prev_status = case["status"]
         new_verification = lc.verification_after_status(case, to)
         fields = {"status": to} | ({"verification": new_verification} if new_verification else {})
         self._touch(conn, case["pk"], now, **fields)
         self._timeline(conn, case["pk"], to, text, "status_change", actor, now)
-        details = {"from": case["status"], "to": to, "explanation": reason}
-        if new_verification:
-            self._verification_entry(conn, case["pk"], now, type_="state", from_=case["verification"], to=new_verification,
-                                     response=None, by="staff", actor_label="Civic team",
-                                     note="Marked resolved again; awaiting citizen verification.")
-            details |= {"verificationFrom": case["verification"], "verificationTo": new_verification}
+        details = {"from": prev_status, "to": to, "explanation": reason}
+        if to == "Marked Resolved":
+            rows = repair_rows if repair_rows is not None else self._repair_evidence_rows(conn, case["pk"])
+            if actor is None:
+                raise RuleViolation(403, "forbidden", "A staff actor is required to claim closure.")
+            if not rows:
+                raise RuleViolation(409, "repair_evidence_required", lc.REPAIR_EVIDENCE_REQUIRED_MESSAGE)
+            round_id, round_number, evidence_ids = self._open_resolution_round(conn, case, actor, reason, now, rows)
+            details |= {"roundId": round_id, "roundNumber": round_number, "evidenceIds": evidence_ids, "verificationLevel": 1}
+            if new_verification:
+                self._verification_entry(conn, case["pk"], now, type_="state", from_=case["verification"], to=new_verification,
+                                         response=None, by="staff", actor_label="Civic team",
+                                         note=f"Round {round_number}: repair evidence submitted (not forensically verified); awaiting citizen verification.")
+                details |= {"verificationFrom": case["verification"], "verificationTo": new_verification}
+            else:
+                self._verification_entry(conn, case["pk"], now, type_="state", from_=case["verification"], to=case["verification"],
+                                         response=None, by="staff", actor_label="Civic team",
+                                         note=f"Round {round_number}: repair evidence submitted (not forensically verified); awaiting citizen verification.")
+        else:
+            if record_event:
+                self._resolution_event(
+                    conn, case["pk"], None, "status_changed", "staff" if actor else "system",
+                    actor["pk"] if actor else None, now, note=reason,
+                    details={"fromStatus": prev_status, "toStatus": to},
+                )
+            if new_verification:
+                self._verification_entry(conn, case["pk"], now, type_="state", from_=case["verification"], to=new_verification,
+                                         response=None, by="staff", actor_label="Civic team",
+                                         note="Marked resolved again; awaiting citizen verification.")
+                details |= {"verificationFrom": case["verification"], "verificationTo": new_verification}
         self._audit(conn, case["pk"], actor, "status_changed", details, client_ip, now)
         case.update(status=to, verification=new_verification or case["verification"])
 
@@ -2084,6 +3203,8 @@ class ComplaintStore:
             "LEFT JOIN staff_accounts s ON s.pk = h.assignee_staff_pk JOIN staff_accounts a ON a.pk = h.actor_staff_pk "
             "WHERE h.complaint_pk = ? ORDER BY h.pk", (case["pk"],)).fetchall()
         active = sum(1 for o in orders if o["status"] in lc.ACTIVE_WORK_ORDER)
+        repair_rows = self._repair_evidence_rows(conn, case["pk"])
+        claimed_by_staff_pk = self._latest_closure_claimant_pk(conn, case["pk"]) if case["status"] == "Disputed" else None
         merges = conn.execute(
             "SELECT m.merge_id, d.public_id AS duplicate, c.public_id AS canonical, m.reason, m.score, m.label, a.username AS actor, m.created_at, "
             "m.reverted_at, r.username AS reverted_by, m.revert_reason FROM complaint_merges m "
@@ -2100,9 +3221,16 @@ class ComplaintStore:
             "assignmentHistory": [{"id": h["assignment_id"], "department": {"code": h["code"], "name": h["name"]}, "assignee": h["assignee"],
                                    "reason": h["reason"], "by": h["actor"], "at": h["assigned_at"]} for h in history],
             "workOrders": orders,
+            "repairEvidence": [_evidence_dict(e) for e in conn.execute(
+                "SELECT * FROM evidence WHERE complaint_pk = ? AND role = 'repair' ORDER BY uploaded_at, pk", (case["pk"],))],
             "notes": [{"id": n["note_id"], "body": n["body"], "createdAt": n["created_at"],
                        "author": {"username": n["username"], "displayName": n["display_name"]}} for n in notes],
-            "allowedActions": lc.allowed_actions(case, actor, active),
+            "witnessSummary": self._proof_summary(conn, case, repair_rows),
+            "resolutionRounds": self._resolution_rounds(conn, case["pk"], include_staff=True),
+            **self._integrity_fields(conn, case),
+            "allowedActions": lc.allowed_actions(case, actor, active, len(repair_rows), claimed_by_staff_pk) + (
+                [{"action": "set_ward", "label": "Set ward"}] if lc.has_role(actor, "supervisor") and case["mergedIntoPk"] is None else []),
+            **self._ward_management(conn, case),
         }
 
     def _work_orders(self, conn, where: str, params: tuple) -> list[dict]:
@@ -2115,7 +3243,8 @@ class ComplaintStore:
         result = []
         for r in rows:
             links = conn.execute(
-                "SELECT l.phase, e.evidence_id, e.role, e.content_type, e.byte_size, e.sha256, e.uploaded_at FROM work_order_evidence l "
+                "SELECT l.phase, e.evidence_id, e.role, e.content_type, e.byte_size, e.sha256, e.captured_at, e.uploaded_at, "
+                "e.gps_lat, e.gps_lng, e.gps_accuracy, e.gps_source, e.gps_source_type, e.gps_timestamp, e.gps_address FROM work_order_evidence l "
                 "JOIN evidence e ON e.pk = l.evidence_pk WHERE l.work_order_pk = ? ORDER BY l.pk", (r["pk"],)).fetchall()
             events = conn.execute(
                 "SELECT e.action, e.from_status, e.to_status, e.note, a.username, e.created_at FROM work_order_events e "
@@ -2126,8 +3255,16 @@ class ComplaintStore:
                 "startedAt": r["started_at"], "completedAt": r["completed_at"], "completionNote": r["completion_note"],
                 "createdBy": r["created_by"], "createdAt": r["created_at"], "updatedAt": r["updated_at"],
                 "overdue": bool(r["due_at"]) and r["status"] in lc.ACTIVE_WORK_ORDER and r["due_at"] < today,
-                "evidence": [{"phase": e["phase"], "evidenceId": e["evidence_id"], "role": e["role"], "contentType": e["content_type"],
-                              "byteSize": e["byte_size"], "sha256": e["sha256"], "uploadedAt": e["uploaded_at"]} for e in links],
+                "evidence": [{
+                    "phase": e["phase"], "evidenceId": e["evidence_id"], "role": e["role"], "contentType": e["content_type"],
+                    "byteSize": e["byte_size"], "sha256": e["sha256"], "capturedAt": e["captured_at"], "uploadedAt": e["uploaded_at"],
+                    "gps": {
+                        "lat": float(e["gps_lat"]), "lng": float(e["gps_lng"]),
+                        "accuracy": float(e["gps_accuracy"]) if e["gps_accuracy"] is not None else None,
+                        "source": e["gps_source"], "sourceType": e["gps_source_type"] or "gps",
+                        "timestamp": e["gps_timestamp"], "address": e["gps_address"],
+                    } if (e["gps_lat"] is not None and e["gps_lng"] is not None) else None,
+                } for e in links],
                 "history": [{"action": e["action"], "from": e["from_status"], "to": e["to_status"], "note": e["note"],
                              "by": e["username"], "at": e["created_at"]} for e in events],
             })
@@ -2141,9 +3278,10 @@ class ComplaintStore:
             case = self._locked_case(conn, public_id)
             actor = self._actor(conn, staff_pk)
             lc.require_expected(case["status"], expected_status)
-            lc.check_status_transition(case, actor, to, explanation, self._active_work_orders(conn, case["pk"]))
+            repair_rows = self._repair_evidence_rows(conn, case["pk"])
+            lc.check_status_transition(case, actor, to, explanation, self._active_work_orders(conn, case["pk"]), len(repair_rows))
             self._change_status(conn, case, actor, to, explanation.strip() or f"Status changed to {to}.", utc_now(), client_ip,
-                                explanation.strip())
+                                explanation.strip(), repair_rows=repair_rows)
         self._mutate("Status change", run)
 
     def assign(self, public_id: str, staff_pk: int, department_code: str, assignee_username: str | None, reason: str,
@@ -2157,38 +3295,51 @@ class ComplaintStore:
             department = {"pk": d["pk"], "code": d["code"], "name": d["name"], "active": bool(d["active"])} if d else None
             assignee = None
             if assignee_username:
-                a = conn.execute("SELECT pk, username, role, disabled_at FROM staff_accounts WHERE username = ?", (assignee_username,)).fetchone()
-                if a is None:
-                    raise RuleViolation(422, "invalid_assignee", "No staff account has that username.")
-                assignee = {"pk": a["pk"], "username": a["username"], "role": a["role"], "disabledAt": a["disabled_at"],
-                            "departmentPks": [r[0] for r in conn.execute("SELECT department_pk FROM staff_departments WHERE staff_pk = ?", (a["pk"],))]}
+                assignee = self._staff_assignee(conn, assignee_username)
             lc.check_assignment(case, actor, department, assignee)
-            reassign = case["departmentPk"] is not None or case["assignedStaffPk"] is not None
-            if reassign and not reason.strip():
-                raise RuleViolation(422, "reason_required", "Give a reason for reassigning this complaint.")
-            if case["departmentPk"] == department["pk"] and case["assignedStaffPk"] == (assignee["pk"] if assignee else None):
-                raise RuleViolation(409, "no_change", "The complaint is already assigned that way.")
-            before = {"department": case["department"] if case["departmentPk"] else None,
-                      "assignee": self._username(conn, case["assignedStaffPk"])}
-            conn.execute(
-                "INSERT INTO complaint_assignments (assignment_id, complaint_pk, department_pk, assignee_staff_pk, reason, actor_staff_pk, assigned_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                ("as_" + secrets.token_urlsafe(12), case["pk"], department["pk"], assignee["pk"] if assignee else None,
-                 reason.strip(), actor["pk"], now))
-            self._touch(conn, case["pk"], now, department=department["name"], department_pk=department["pk"],
-                        assigned_staff_pk=assignee["pk"] if assignee else None)
-            self._audit(conn, case["pk"], actor, "reassigned" if reassign else "assigned",
-                        {"from": before, "to": {"department": department["code"], "assignee": assignee["username"] if assignee else None},
-                         "reason": reason.strip()}, client_ip, now)
-            case.update(departmentPk=department["pk"], department=department["name"])
-            # Public text names the department only; individual staff are never named publicly. When the
-            # assignment also moves the status, the status change carries the text (one public entry, not two).
-            text = f"{'Reassigned' if reassign else 'Assigned'} to {department['name']}."
-            if to := lc.status_after_assignment(case):
-                self._change_status(conn, case, actor, to, text, now, client_ip)
-            else:
-                self._timeline(conn, case["pk"], case["status"], text, "assignment", actor, now)
+            self._apply_assignment(conn, case, actor, department, assignee, reason, now, client_ip)
         self._mutate("Assignment", run)
+
+    def _staff_assignee(self, conn, username: str) -> dict:
+        a = conn.execute("SELECT pk, username, role, disabled_at FROM staff_accounts WHERE username = ?", (username,)).fetchone()
+        if a is None:
+            raise RuleViolation(422, "invalid_assignee", "No staff account has that username.")
+        return {"pk": a["pk"], "username": a["username"], "role": a["role"], "disabledAt": a["disabled_at"],
+                "departmentPks": [r[0] for r in conn.execute("SELECT department_pk FROM staff_departments WHERE staff_pk = ?", (a["pk"],))]}
+
+    def _apply_assignment(self, conn, case: dict, actor: dict, department: dict, assignee: dict | None, reason: str, now: str,
+                          client_ip: str | None) -> None:
+        """Write an already validated (lc.check_assignment) assignment: history row, complaint, audit and public timeline."""
+        reassign = case["departmentPk"] is not None or case["assignedStaffPk"] is not None
+        if reassign and not reason.strip():
+            raise RuleViolation(422, "reason_required", "Give a reason for reassigning this complaint.")
+        if case["departmentPk"] == department["pk"] and case["assignedStaffPk"] == (assignee["pk"] if assignee else None):
+            raise RuleViolation(409, "no_change", "The complaint is already assigned that way.")
+        before = {"department": case["department"] if case["departmentPk"] else None,
+                  "assignee": self._username(conn, case["assignedStaffPk"])}
+        conn.execute(
+            "INSERT INTO complaint_assignments (assignment_id, complaint_pk, department_pk, assignee_staff_pk, reason, actor_staff_pk, assigned_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("as_" + secrets.token_urlsafe(12), case["pk"], department["pk"], assignee["pk"] if assignee else None,
+             reason.strip(), actor["pk"], now))
+        self._touch(conn, case["pk"], now, department=department["name"], department_pk=department["pk"],
+                    assigned_staff_pk=assignee["pk"] if assignee else None)
+        self._audit(conn, case["pk"], actor, "reassigned" if reassign else "assigned",
+                    {"from": before, "to": {"department": department["code"], "assignee": assignee["username"] if assignee else None},
+                     "reason": reason.strip()}, client_ip, now)
+        self._resolution_event(
+            conn, case["pk"], None, "assigned", "staff", actor["pk"], now,
+            note=reason.strip(),
+            details={"departmentCode": department["code"], "reassigned": reassign, "hasAssignee": assignee is not None},
+        )
+        case.update(departmentPk=department["pk"], department=department["name"], assignedStaffPk=assignee["pk"] if assignee else None)
+        # Public text names the department only; individual staff are never named publicly. When the
+        # assignment also moves the status, the status change carries the text (one public entry, not two).
+        text = f"{'Reassigned' if reassign else 'Assigned'} to {department['name']}."
+        if to := lc.status_after_assignment(case):
+            self._change_status(conn, case, actor, to, text, now, client_ip)
+        else:
+            self._timeline(conn, case["pk"], case["status"], text, "assignment", actor, now)
 
     @staticmethod
     def _username(conn, staff_pk: int | None) -> str | None:
@@ -2231,7 +3382,7 @@ class ComplaintStore:
             lc.require_expected(case["status"], expected_status)
             lc.check_reinspection(case, actor, note)
             if reopen:  # validated before anything is written
-                lc.check_status_transition(case, actor, "In Progress", note, self._active_work_orders(conn, case["pk"]))
+                lc.check_status_transition(case, actor, "Reopened", note, self._active_work_orders(conn, case["pk"]))
             self._touch(conn, case["pk"], now, verification="Reinspection Required")
             self._verification_entry(conn, case["pk"], now, type_="state", from_=case["verification"], to="Reinspection Required",
                                      response=None, by="staff", actor_label="Civic team", note=note.strip())
@@ -2241,26 +3392,183 @@ class ComplaintStore:
                         {"from": case["verification"], "to": "Reinspection Required", "note": note.strip(), "reopen": reopen}, client_ip, now)
             case["verification"] = "Reinspection Required"
             if reopen:
-                self._change_status(conn, case, actor, "In Progress", note.strip(), now, client_ip, note.strip())
+                rnd = self._current_round(conn, case["pk"])
+                self._resolution_event(conn, case["pk"], rnd["pk"] if rnd else None, "reopened", "staff", actor["pk"], now,
+                                       note=note.strip(), details={"fromStatus": case["status"], "toStatus": "Reopened"})
+                self._change_status(conn, case, actor, "Reopened", note.strip(), now, client_ip, note.strip(), record_event=False)
         self._mutate("Reinspection request", run)
 
-    def citizen_response(self, public_id: str, response: str, client_ip: str | None = None) -> dict:
-        """Record a citizen response (the caller has already verified the claim code). Returns
-        {"verification", "changed"}. Never changes the operational status."""
+    def decide_dispute(self, public_id: str, staff_pk: int, decision: str, reason: str, expected_status: str | None,
+                       client_ip: str | None = None) -> None:
+        """Supervisor decision on a contested dispute (uphold -> Reopened, reject -> Marked Resolved awaiting verification).
+        Refuses if the deciding staff member is the same officer who claimed closure."""
         def run(conn):
             now = utc_now()
             case = self._locked_case(conn, public_id)
-            new = lc.citizen_verification(case, response)
-            self._verification_entry(conn, case["pk"], now, type_="response", from_=case["verification"] if new else None,
-                                     to=new, response=response, by="citizen", actor_label="Citizen")
-            if new:
-                self._touch(conn, case["pk"], now, verification=new)
-                if new == "Disputed":
-                    self._timeline(conn, case["pk"], case["status"],
-                                   "A citizen reports the issue still appears present after the marked repair.", "verification", None, now)
-            self._audit(conn, case["pk"], None, "citizen_response", {"response": response, "from": case["verification"], "to": new},
-                        client_ip, now, actor_type="citizen")
-            return {"verification": new or case["verification"], "changed": new is not None}
+            actor = self._actor(conn, staff_pk)
+            lc.require_expected(case["status"], expected_status)
+            claimed_by = self._latest_closure_claimant_pk(conn, case["pk"])
+            lc.check_dispute_decision(case, actor, decision, reason, claimed_by)
+            rnd = self._current_round(conn, case["pk"])
+            clean_reason = reason.strip()
+            if decision == "uphold":
+                new_status, new_verification, event_type = "Reopened", "Reinspection Required", "dispute_upheld"
+                public_text = f"Dispute upheld by supervisor; case reopened for rework. {clean_reason}"
+            else:
+                unacked = self._unacknowledged_flags(conn, case["pk"])
+                if unacked:
+                    raise RuleViolation(
+                        409, "integrity_acknowledgement_required",
+                        "Acknowledge all flagged repair evidence assessments before rejecting a dispute.",
+                    )
+                new_status, new_verification, event_type = "Marked Resolved", "Pending Verification", "dispute_rejected"
+                public_text = f"Dispute reviewed and rejected by supervisor; returned to awaiting verification (history preserved). {clean_reason}"
+            self._touch(conn, case["pk"], now, status=new_status, verification=new_verification)
+            self._resolution_event(
+                conn, case["pk"], rnd["pk"] if rnd else None, event_type, "staff", actor["pk"], now,
+                note=clean_reason,
+                details={"fromStatus": case["status"], "toStatus": new_status,
+                         "fromVerification": case["verification"], "toVerification": new_verification},
+            )
+            self._verification_entry(conn, case["pk"], now, type_="state", from_=case["verification"], to=new_verification,
+                                     response=None, by="staff", actor_label="Civic team", note=clean_reason)
+            self._timeline(conn, case["pk"], new_status, public_text, "verification", actor, now)
+            self._audit(conn, case["pk"], actor, "dispute_decided",
+                        {"decision": decision, "reason": clean_reason, "fromStatus": case["status"], "toStatus": new_status,
+                         "fromVerification": case["verification"], "toVerification": new_verification,
+                         "roundId": rnd["round_id"] if rnd else None}, client_ip, now)
+        self._mutate("Dispute decision", run)
+
+    def provisional_close(self, public_id: str, staff_pk: int, reason: str, expected_status: str | None,
+                          client_ip: str | None = None) -> None:
+        """Supervisor-triggered closure after citizen silence. Marks Provisionally Closed-Unverified and
+        verification=Unconfirmed — silence is never approval and never Verified Resolved."""
+        def run(conn):
+            now = utc_now()
+            case = self._locked_case(conn, public_id)
+            actor = self._actor(conn, staff_pk)
+            lc.require_expected(case["status"], expected_status)
+            lc.check_provisional_close(case, actor, reason)
+            unacked = self._unacknowledged_flags(conn, case["pk"])
+            if unacked:
+                raise RuleViolation(
+                    409, "integrity_acknowledgement_required",
+                    "Acknowledge all flagged repair evidence assessments before provisionally closing this complaint.",
+                )
+            rnd = self._current_round(conn, case["pk"])
+            clean_reason = reason.strip()
+            new_status, new_verification = "Provisionally Closed-Unverified", "Unconfirmed"
+            self._touch(conn, case["pk"], now, status=new_status, verification=new_verification)
+            self._resolution_event(
+                conn, case["pk"], rnd["pk"] if rnd else None, "provisionally_closed_unverified", "staff", actor["pk"], now,
+                note=clean_reason,
+                details={"fromStatus": case["status"], "toStatus": new_status, "silenceMeansUnconfirmed": True},
+            )
+            self._verification_entry(conn, case["pk"], now, type_="state", from_=case["verification"], to=new_verification,
+                                     response=None, by="staff", actor_label="Civic team",
+                                     note=f"No citizen response within window (unconfirmed, not verified): {clean_reason}")
+            self._timeline(conn, case["pk"], new_status,
+                           f"Provisionally closed-unverified after confirmation window with no citizen response. Remains challengeable. {clean_reason}",
+                           "verification", actor, now)
+            self._audit(conn, case["pk"], actor, "provisionally_closed_unverified",
+                        {"reason": clean_reason, "fromStatus": case["status"], "toStatus": new_status,
+                         "fromVerification": case["verification"], "toVerification": new_verification,
+                         "roundId": rnd["round_id"] if rnd else None}, client_ip, now)
+        self._mutate("Provisional closure", run)
+
+    def citizen_response(self, public_id: str, response: str, client_ip: str | None = None, *,
+                         reason_code: str | None = None, note: str = "", via: str = "claim_code",
+                         resident_id: str | None = None) -> dict:
+        """Record a citizen response (the caller has already verified the claim code or resident ownership).
+        Disputes move the case OUT of closure into status='Disputed'; Level 1 confirmation with repair
+        evidence moves status to 'Verified Resolved'. Returns {verification, status, changed, roundNumber,
+        disputeReasonCode}."""
+        clean_note = (note or "").strip()[:500]
+
+        def run(conn):
+            now = utc_now()
+            case = self._locked_case(conn, public_id)
+            rnd = self._current_round(conn, case["pk"])
+            level = int(rnd["verification_level"]) if rnd is not None else 1
+            if rnd is not None:
+                has_repair = conn.execute("SELECT COUNT(*) FROM resolution_round_evidence WHERE round_pk = ? AND role = 'repair'",
+                                          (rnd["pk"],)).fetchone()[0] > 0
+            else:
+                has_repair = len(self._repair_evidence_rows(conn, case["pk"])) > 0
+            new_status, new_verification, effective_reason = lc.citizen_verification(
+                case, response, reason_code=reason_code, verification_level=level, has_repair_evidence=has_repair
+            )
+            changed = (new_status is not None) or (new_verification is not None)
+            target_status = new_status or case["status"]
+            target_verification = new_verification or case["verification"]
+            entry_note = ""
+            if effective_reason:
+                label = lc.DISPUTE_REASON_LABELS[effective_reason]
+                entry_note = f"{label}" + (f": {clean_note}" if clean_note else "")
+            elif clean_note:
+                entry_note = clean_note
+            self._verification_entry(
+                conn, case["pk"], now, type_="response",
+                from_=case["verification"] if new_verification else None,
+                to=new_verification, response=response, by="citizen", actor_label="Citizen",
+                note=entry_note,
+            )
+            if changed:
+                updates = {}
+                if new_status is not None:
+                    updates["status"] = new_status
+                if new_verification is not None:
+                    updates["verification"] = new_verification
+                self._touch(conn, case["pk"], now, **updates)
+                if new_status == "Disputed":
+                    self._resolution_event(
+                        conn, case["pk"], rnd["pk"] if rnd else None, "citizen_disputed", "citizen", None, now,
+                        reason_code=effective_reason, note=clean_note,
+                        details={"fromStatus": case["status"], "toStatus": "Disputed", "fromVerification": case["verification"]},
+                    )
+                    reason_label = lc.DISPUTE_REASON_LABELS[effective_reason]
+                    self._timeline(
+                        conn, case["pk"], "Disputed",
+                        f"Closure disputed by complainant ({reason_label}). Reopened for supervisor review.",
+                        "verification", None, now,
+                    )
+                elif new_verification == "Citizen Confirmed":
+                    self._resolution_event(
+                        conn, case["pk"], rnd["pk"] if rnd else None, "citizen_confirmed", "citizen", None, now,
+                        note=clean_note,
+                        details={"fromStatus": case["status"], "toStatus": target_status, "verificationLevel": level},
+                    )
+                    if new_status == "Verified Resolved":
+                        self._resolution_event(
+                            conn, case["pk"], rnd["pk"] if rnd else None, "verified", "system", None, now,
+                            details={"fromStatus": case["status"], "toStatus": "Verified Resolved", "verificationLevel": level},
+                        )
+                        self._timeline(
+                            conn, case["pk"], "Verified Resolved",
+                            "Repair confirmed by complainant (submitted repair evidence + complainant confirmation; forensic and neighbourhood checks pending).",
+                            "verification", None, now,
+                        )
+            elif response == "Cannot Confirm" and rnd is not None:
+                self._resolution_event(
+                    conn, case["pk"], rnd["pk"], "citizen_cannot_confirm", "citizen", None, now,
+                    note=clean_note, details={"status": case["status"]},
+                )
+            audit_details = {
+                "response": response, "from": case["verification"], "to": new_verification,
+                "fromStatus": case["status"], "toStatus": new_status,
+                "reasonCode": effective_reason, "via": via,
+                "roundNumber": int(rnd["round_number"]) if rnd is not None else None,
+            }
+            if resident_id:
+                audit_details["residentId"] = resident_id
+            self._audit(conn, case["pk"], None, "citizen_response", audit_details, client_ip, now, actor_type="citizen")
+            return {
+                "verification": target_verification,
+                "status": target_status,
+                "changed": changed,
+                "roundNumber": int(rnd["round_number"]) if rnd is not None else None,
+                "disputeReasonCode": effective_reason,
+            }
         return self._mutate("Citizen response", run)
 
     # --- Work orders ---
@@ -2363,19 +3671,94 @@ class ComplaintStore:
             lc.require_scope(case, actor)
             if order["status"] == "Cancelled":
                 raise RuleViolation(409, "invalid_transition", "Evidence cannot be added to a cancelled work order.")
+            gps_meta = meta.get("gps") or {}
             evidence_pk = conn.insert(
                 "INSERT INTO evidence (evidence_id, complaint_pk, role, storage_key, media_type, content_type, byte_size, sha256, captured_at, "
-                "uploaded_at, storage_backend, uploaded_by_staff_pk) VALUES (?, ?, 'repair', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "uploaded_at, storage_backend, uploaded_by_staff_pk, "
+                "gps_lat, gps_lng, gps_accuracy, gps_source, gps_source_type, gps_timestamp, gps_address) "
+                "VALUES (?, ?, 'repair', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (meta["evidenceId"], case["pk"], meta["storageKey"], meta["mediaType"], meta["contentType"], meta["byteSize"],
-                 meta["sha256"], meta.get("capturedAt"), meta["uploadedAt"], meta.get("storageBackend", "local"), actor["pk"]))
+                 meta["sha256"], meta.get("capturedAt"), meta["uploadedAt"], meta.get("storageBackend", "local"), actor["pk"],
+                 gps_meta.get("lat"), gps_meta.get("lng"), gps_meta.get("accuracy"), gps_meta.get("source"),
+                 gps_meta.get("sourceType"), gps_meta.get("timestamp"), gps_meta.get("address")))
             conn.execute("INSERT INTO work_order_evidence (work_order_pk, evidence_pk, phase, linked_by_staff_pk, linked_at) "
                          "VALUES (?, ?, 'after', ?, ?)", (order["pk"], evidence_pk, actor["pk"], now))
             self._timeline(conn, case["pk"], case["status"], "After-repair evidence was attached for review.", "work_order", actor, now)
             self._touch(conn, case["pk"], now)
             self._audit(conn, case["pk"], actor, "repair_evidence_added",
                         {"workOrderId": work_order_id, "evidenceId": meta["evidenceId"], "sha256": meta["sha256"]}, client_ip, now)
+            self._resolution_event(
+                conn, case["pk"], None, "evidence_added", "staff", actor["pk"], now,
+                details={"evidenceId": meta["evidenceId"], "evidenceRole": "repair",
+                         "mediaType": meta["mediaType"], "evidenceSha256": meta["sha256"]},
+            )
             return _evidence_dict(conn.execute("SELECT * FROM evidence WHERE pk = ?", (evidence_pk,)).fetchone())
         return self._mutate("Repair evidence", run)
+
+    def add_case_repair_evidence(self, public_id: str, staff_pk: int, meta: dict, client_ip: str | None = None) -> dict:
+        """Attach a repair photo directly to a case without manufacturing a work order."""
+        def run(conn):
+            case = self._locked_case(conn, public_id)
+            actor = self._actor(conn, staff_pk)
+            lc.require_scope(case, actor)
+            now = utc_now()
+            gps_meta = meta.get("gps") or {}
+            evidence_pk = conn.insert(
+                "INSERT INTO evidence (evidence_id, complaint_pk, role, storage_key, media_type, content_type, byte_size, sha256, captured_at, "
+                "uploaded_at, storage_backend, uploaded_by_staff_pk, "
+                "gps_lat, gps_lng, gps_accuracy, gps_source, gps_source_type, gps_timestamp, gps_address) "
+                "VALUES (?, ?, 'repair', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (meta["evidenceId"], case["pk"], meta["storageKey"], meta["mediaType"], meta["contentType"], meta["byteSize"],
+                 meta["sha256"], meta.get("capturedAt"), meta["uploadedAt"], meta.get("storageBackend", "local"), actor["pk"],
+                 gps_meta.get("lat"), gps_meta.get("lng"), gps_meta.get("accuracy"), gps_meta.get("source"),
+                 gps_meta.get("sourceType"), gps_meta.get("timestamp"), gps_meta.get("address")))
+            self._timeline(conn, case["pk"], case["status"], "After-repair evidence was attached for review.", "work_order", actor, now)
+            self._touch(conn, case["pk"], now)
+            self._audit(conn, case["pk"], actor, "repair_evidence_added",
+                        {"evidenceId": meta["evidenceId"], "sha256": meta["sha256"]}, client_ip, now)
+            self._resolution_event(
+                conn, case["pk"], None, "evidence_added", "staff", actor["pk"], now,
+                details={"evidenceId": meta["evidenceId"], "evidenceRole": "repair",
+                         "mediaType": meta["mediaType"], "evidenceSha256": meta["sha256"]},
+            )
+            return _evidence_dict(conn.execute("SELECT * FROM evidence WHERE pk = ?", (evidence_pk,)).fetchone())
+        return self._mutate("Repair evidence", run)
+
+    def case_evidence(self, public_id: str, evidence_id: str, staff_pk: int | None = None) -> dict | None:
+        """Staff: scoped access. Public: repair evidence only while the case is in a closed/awaiting-verification
+        state (never original complaint photos, and never while disputed or reopened)."""
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT e.*, c.status FROM evidence e JOIN complaints c ON c.pk = e.complaint_pk "
+                    "WHERE c.public_id = ? AND e.evidence_id = ?", (public_id, evidence_id)).fetchone()
+                if row is None:
+                    return None
+                if staff_pk is not None:
+                    lc.require_scope(self._case(conn, public_id), self._actor(conn, staff_pk))
+                elif not (row["role"] == "repair" and row["status"] in lc.CLOSED_NON_CONTESTED_STATUSES):
+                    return None
+                return _evidence_dict(row) | {"pk": row["pk"]}
+        except RuleViolation:
+            raise
+        except DB_ERRORS as exc:
+            raise StoreError("Evidence could not be read") from exc
+
+    def public_evidence(self, public_id: str) -> list[dict]:
+        """Public-safe repair evidence descriptors only: no original complaint photos, no storage keys,
+        checksums, staff identities or location."""
+        try:
+            with closing(self._connect()) as conn:
+                marks = ", ".join("?" * len(lc.CLOSED_NON_CONTESTED_STATUSES))
+                rows = conn.execute(
+                    "SELECT e.evidence_id, e.role, e.media_type, e.uploaded_at FROM evidence e "
+                    "JOIN complaints c ON c.pk = e.complaint_pk WHERE c.public_id = ? AND "
+                    f"e.role = 'repair' AND c.status IN ({marks}) "
+                    "ORDER BY e.uploaded_at, e.pk", (public_id, *lc.CLOSED_NON_CONTESTED_STATUSES)).fetchall()
+                return [{"evidenceId": r["evidence_id"], "phase": "after",
+                         "mediaType": r["media_type"], "uploadedAt": r["uploaded_at"]} for r in rows]
+        except DB_ERRORS as exc:
+            raise StoreError("Evidence could not be read") from exc
 
     def work_order_evidence(self, work_order_id: str, evidence_id: str, staff_pk: int) -> dict | None:
         """Metadata (with pk and storage key, for streaming) of one file linked to a work order the staff member may see."""
@@ -2593,6 +3976,950 @@ class ComplaintStore:
             for case, other in ((a, other_id), (b, public_id)):
                 self._audit(conn, case["pk"], actor, "duplicate_dismissed", {"other": other, "reason": reason.strip()}, client_ip, now)
         self._mutate("Duplicate dismissal", run)
+
+
+    # ---------- Wards, zones and supervisor operations (named feature ward_zone_operations) ----------
+    # Ward assignment rules and geographic scope live in wards.py. Every supervisor read is limited to
+    # the actor's scope; every write locks the complaint, re-checks role and scope on current rows, and
+    # writes its history row and audit record in the same transaction.
+
+    _WARD_JOIN = ("SELECT w.pk, w.ward_number, w.name, w.active, w.testing, w.boundary_geojson IS NOT NULL AS has_boundary, "
+                  "z.pk AS zone_pk, z.zone_number, z.name AS zone_name FROM wards w JOIN zones z ON z.pk = w.zone_pk")
+
+    @staticmethod
+    def _ward_dict(r) -> dict:
+        return {"number": r["ward_number"], "name": r["name"], "active": bool(r["active"]), "testing": bool(r["testing"]),
+                "hasBoundary": bool(r["has_boundary"]), "zone": {"number": r["zone_number"], "name": r["zone_name"]}}
+
+    def _ward_ref(self, conn, ward_pk: int | None) -> dict | None:
+        if ward_pk is None:
+            return None
+        row = conn.execute(self._WARD_JOIN + " WHERE w.pk = ?", (ward_pk,)).fetchone()
+        return self._ward_dict(row) if row else None
+
+    def _integrity_enabled(self, conn) -> bool:
+        """True once the evidence_integrity feature tables exist."""
+        if not self._has_integrity:
+            sql = ("SELECT to_regclass('evidence_integrity_assessments') IS NOT NULL" if self.db.backend == "postgres"
+                   else "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evidence_integrity_assessments')")
+            self._has_integrity = bool(conn.execute(sql).fetchone()[0])
+        return self._has_integrity
+
+    def _integrity_fields(self, conn, case: dict) -> dict:
+        if not self._integrity_enabled(conn):
+            return {"integrityAssessments": [], "integrityAcknowledgements": [], "unacknowledgedFlags": []}
+        report = self._integrity_report(conn, case["pk"], case["id"])
+        return {
+            "integrityAssessments": report["assessments"],
+            "integrityAcknowledgements": report["acknowledgements"],
+            "unacknowledgedFlags": report["unacknowledgedFlags"],
+        }
+
+    def _citizen_integrity_summary(self, conn, complaint_pk: int) -> dict | None:
+        """Citizen/public-safe summary of the latest repair evidence integrity assessment."""
+        if not self._integrity_enabled(conn):
+            return None
+        row = conn.execute(
+            "SELECT citizen_summary_json FROM evidence_integrity_assessments "
+            "WHERE complaint_pk = ? ORDER BY pk DESC LIMIT 1",
+            (complaint_pk,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row["citizen_summary_json"])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _format_integrity_assessment(row, public_id: str, acked_pks: set[int]) -> dict:
+        try:
+            checks = json.loads(row["checks_json"])
+        except ValueError:
+            checks = []
+        try:
+            thresholds = json.loads(row["thresholds_json"])
+        except ValueError:
+            thresholds = {}
+        try:
+            flags = json.loads(row["flag_reasons_json"])
+        except ValueError:
+            flags = []
+        outcome = row["outcome"]
+        return {
+            "assessmentId": row["assessment_id"],
+            "complaintId": public_id,
+            "evidenceId": row["evidence_id"],
+            "roundNumber": int(row["round_number"]) if row["round_number"] is not None else None,
+            "eventId": row["event_id"],
+            "algorithmVersion": row["algorithm_version"],
+            "outcome": outcome,
+            "label": ei.OUTCOME_LABELS.get(outcome, outcome),
+            "overallScore": float(row["overall_score"]) if row["overall_score"] is not None else None,
+            "disclaimer": ei.DISCLAIMER,
+            "checks": checks,
+            "thresholds": thresholds,
+            "inspectionFlags": flags,
+            "hasInspectionFlag": bool(row["has_inspection_flag"]),
+            "acknowledged": row["pk"] in acked_pks,
+            "assessedAt": row["assessed_at"],
+        }
+
+    def _integrity_report(self, conn, complaint_pk: int, public_id: str) -> dict:
+        rows = conn.execute(
+            "SELECT * FROM evidence_integrity_assessments WHERE complaint_pk = ? ORDER BY pk DESC",
+            (complaint_pk,),
+        ).fetchall()
+        ack_rows = conn.execute(
+            "SELECT a.*, s.username, s.display_name FROM evidence_integrity_acknowledgements a "
+            "JOIN staff_accounts s ON s.pk = a.staff_pk WHERE a.complaint_pk = ? ORDER BY a.pk DESC",
+            (complaint_pk,),
+        ).fetchall()
+        acked_pks = {int(a["assessment_pk"]) for a in ack_rows}
+        assessments = [self._format_integrity_assessment(r, public_id, acked_pks) for r in rows]
+        acks = [{
+            "ackId": a["ack_id"],
+            "assessmentId": a["assessment_id"],
+            "evidenceId": a["evidence_id"],
+            "roundNumber": int(a["round_number"]) if a["round_number"] is not None else None,
+            "acknowledgedBy": {"username": a["username"], "displayName": a["display_name"]},
+            "note": a["note"],
+            "acknowledgedAt": a["acknowledged_at"],
+        } for a in ack_rows]
+        # Latest assessment per evidence item that carries an unacknowledged human-inspection flag.
+        latest_by_ev: dict[str, dict] = {}
+        for a in assessments:
+            latest_by_ev.setdefault(a["evidenceId"], a)
+        unacked = [a for a in latest_by_ev.values() if a["hasInspectionFlag"] and not a["acknowledged"]]
+        return {
+            "complaintId": public_id,
+            "assessments": assessments,
+            "acknowledgements": acks,
+            "unacknowledgedFlags": unacked,
+        }
+
+    def _unacknowledged_flags(self, conn, complaint_pk: int) -> list[dict]:
+        if not self._integrity_enabled(conn):
+            return []
+        row = conn.execute("SELECT public_id FROM complaints WHERE pk = ?", (complaint_pk,)).fetchone()
+        if row is None:
+            return []
+        return self._integrity_report(conn, complaint_pk, row["public_id"])["unacknowledgedFlags"]
+
+    def get_integrity_report(self, public_id: str, staff_pk: int) -> dict | None:
+        try:
+            with closing(self._connect()) as conn:
+                case = self._case(conn, public_id)
+                if case is None:
+                    return None
+                lc.require_scope(case, self._actor(conn, staff_pk))
+                if not self._integrity_enabled(conn):
+                    return {"complaintId": public_id, "assessments": [], "acknowledgements": [], "unacknowledgedFlags": []}
+                return self._integrity_report(conn, case["pk"], case["id"])
+        except RuleViolation:
+            raise
+        except DB_ERRORS as exc:
+            raise StoreError("Evidence integrity report could not be read") from exc
+
+    def store_evidence_phash(self, evidence_id: str, phash: str | None) -> None:
+        """Store perceptual hash on a newly uploaded evidence row (if not yet set)."""
+        if not phash:
+            return
+        prefix = ei.phash_prefix(phash)
+        try:
+            with closing(self._connect()) as conn, conn.transaction():
+                if not self._integrity_enabled(conn):
+                    return
+                conn.execute("UPDATE evidence SET phash = ?, phash_prefix = ? WHERE evidence_id = ? AND phash IS NULL",
+                             (phash, prefix, evidence_id))
+        except DB_ERRORS as exc:
+            logger.warning("Could not persist perceptual hash: %s", exc)
+
+    def _load_reuse_candidates(self, conn, exclude_evidence_id: str) -> list[dict]:
+        rows = conn.execute(
+            "SELECT e.evidence_id, e.role, e.sha256, e.phash, c.public_id "
+            "FROM evidence e JOIN complaints c ON c.pk = e.complaint_pk "
+            "WHERE e.evidence_id != ? AND (e.phash IS NOT NULL OR e.sha256 IS NOT NULL)",
+            (exclude_evidence_id,),
+        ).fetchall()
+        return [{
+            "evidenceId": r["evidence_id"],
+            "complaintId": r["public_id"],
+            "role": r["role"],
+            "sha256": r["sha256"],
+            "phash": r["phash"],
+        } for r in rows]
+
+    def run_integrity_assessment(
+        self,
+        public_id: str,
+        evidence_id: str,
+        storages: dict,
+        *,
+        actor_staff_pk: int | None = None,
+        client_ip: str | None = None,
+    ) -> dict:
+        """Run deterministic preliminary checks on one repair evidence item, persist an immutable
+        assessment record, store its perceptual hash on `evidence`, and append a Task 2 hash-chained
+        `evidence_integrity_checked` event inside one atomic transaction."""
+        from .evidence_access import open_evidence
+
+        def _read_bytes(ev_row: dict | None) -> bytes | None:
+            if not ev_row:
+                return None
+            if ev_row.get("byte_size", 0) > 40 * 1024 * 1024:
+                return None
+            try:
+                handle = open_evidence(storages, {
+                    "storageBackend": ev_row["storage_backend"],
+                    "storageKey": ev_row["storage_key"],
+                })
+                if handle is None:
+                    return None
+                try:
+                    return handle.read()
+                finally:
+                    handle.close()
+            except Exception:
+                return None
+
+        # Phase A: read snapshot & bytes outside write lock.
+        try:
+            with closing(self._connect()) as conn:
+                if not self._integrity_enabled(conn):
+                    return {}
+                crow = conn.execute(
+                    "SELECT pk, public_id, gps_lat, gps_lng, gps_accuracy, gps_source_type, "
+                    "created_at, uploaded_at FROM complaints WHERE public_id = ?",
+                    (public_id,),
+                ).fetchone()
+                if crow is None:
+                    raise RuleViolation(404, "not_found", "No complaint was found with that ID.")
+                if actor_staff_pk is not None:
+                    lc.require_scope(self._case(conn, public_id), self._actor(conn, actor_staff_pk))
+                ev = conn.execute(
+                    "SELECT * FROM evidence WHERE complaint_pk = ? AND evidence_id = ?",
+                    (crow["pk"], evidence_id),
+                ).fetchone()
+                if ev is None:
+                    raise RuleViolation(404, "evidence_not_found", "No such evidence for this complaint.")
+                orig = conn.execute(
+                    "SELECT * FROM evidence WHERE complaint_pk = ? AND role = 'original' LIMIT 1",
+                    (crow["pk"],),
+                ).fetchone()
+                rnd = conn.execute(
+                    "SELECT r.pk, r.round_number, r.claimed_at FROM resolution_rounds r "
+                    "JOIN resolution_round_evidence re ON re.round_pk = r.pk "
+                    "WHERE re.evidence_pk = ? ORDER BY r.round_number DESC LIMIT 1",
+                    (ev["pk"],),
+                ).fetchone()
+                if rnd is None:
+                    rnd = conn.execute(
+                        "SELECT pk, round_number, claimed_at FROM resolution_rounds "
+                        "WHERE complaint_pk = ? ORDER BY round_number DESC LIMIT 1",
+                        (crow["pk"],),
+                    ).fetchone()
+                candidates = self._load_reuse_candidates(conn, evidence_id)
+                ev_dict = dict(ev)
+                orig_dict = dict(orig) if orig is not None else None
+                complaint_dict = dict(crow)
+                rnd_dict = dict(rnd) if rnd is not None else None
+        except RuleViolation:
+            raise
+        except DB_ERRORS as exc:
+            raise StoreError("Could not read evidence for integrity assessment") from exc
+
+        repair_bytes = _read_bytes(ev_dict)
+        orig_bytes = _read_bytes(orig_dict) if orig_dict and orig_dict.get("media_type") == "photo" else None
+        repair_gps = (
+            {"lat": float(ev_dict["gps_lat"]), "lng": float(ev_dict["gps_lng"]),
+             "sourceType": ev_dict.get("gps_source_type") or "gps"}
+            if ev_dict.get("gps_lat") is not None and ev_dict.get("gps_lng") is not None
+            else None
+        )
+        complaint_gps = {"lat": float(complaint_dict["gps_lat"]), "lng": float(complaint_dict["gps_lng"])}
+        result = ei.assess_evidence(
+            evidence_id=evidence_id,
+            complaint_id=public_id,
+            media_type=ev_dict["media_type"],
+            content_type=ev_dict["content_type"],
+            byte_size=int(ev_dict["byte_size"]),
+            repair_bytes=repair_bytes,
+            repair_sha256=ev_dict["sha256"],
+            repair_gps=repair_gps,
+            complaint_gps=complaint_gps,
+            complaint_submitted_at=complaint_dict["uploaded_at"],
+            captured_at=ev_dict.get("captured_at"),
+            uploaded_at=ev_dict["uploaded_at"],
+            closure_claimed_at=rnd_dict["claimed_at"] if rnd_dict else None,
+            original_bytes=orig_bytes,
+            original_content_type=orig_dict["content_type"] if orig_dict else None,
+            original_sha256=orig_dict["sha256"] if orig_dict else None,
+            original_phash=orig_dict.get("phash") if orig_dict else None,
+            reuse_candidates=candidates,
+        )
+
+        # Phase B: persist immutable assessment + perceptual hash + hash-chained event atomically.
+        def run(conn):
+            now = utc_now()
+            case = self._locked_case(conn, public_id)
+            assessment_id = "ia_" + secrets.token_urlsafe(12)
+            if result.get("phash"):
+                conn.execute(
+                    "UPDATE evidence SET phash = ?, phash_prefix = ? WHERE pk = ? AND phash IS NULL",
+                    (result["phash"], ei.phash_prefix(result["phash"]), ev_dict["pk"]),
+                )
+            round_pk = rnd_dict["pk"] if rnd_dict else None
+            round_number = int(rnd_dict["round_number"]) if rnd_dict else None
+            # NOTE: Public hash-chained metadata includes IDs, outcome, and algorithm version ONLY.
+            # Score, per-check breakdown, GPS, EXIF, and duplicate match IDs are NEVER exposed publicly
+            # (they are integrity-bound inside detailsSha256).
+            event_id = self._resolution_event(
+                conn, case["pk"], round_pk, "evidence_integrity_checked",
+                "staff" if actor_staff_pk is not None else "system",
+                actor_staff_pk, now,
+                details={
+                    "evidenceId": evidence_id,
+                    "assessmentId": assessment_id,
+                    "outcome": result["outcome"],
+                    "algorithmVersion": result["algorithmVersion"],
+                    "overallScore": result["overallScore"],
+                },
+            )
+            conn.insert(
+                "INSERT INTO evidence_integrity_assessments ("
+                "assessment_id, complaint_pk, evidence_pk, evidence_id, round_pk, round_number, "
+                "event_id, algorithm_version, outcome, overall_score, checks_json, thresholds_json, "
+                "citizen_summary_json, has_inspection_flag, flag_reasons_json, assessed_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    assessment_id, case["pk"], ev_dict["pk"], evidence_id, round_pk, round_number,
+                    event_id, result["algorithmVersion"], result["outcome"], result["overallScore"],
+                    json.dumps(result["checks"], sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(result["thresholds"], sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(result["citizenSummary"], sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+                    1 if result["hasInspectionFlag"] else 0,
+                    json.dumps(result["inspectionFlags"], ensure_ascii=False, separators=(",", ":")),
+                    now,
+                ),
+            )
+            self._audit(
+                conn, case["pk"], self._actor(conn, actor_staff_pk) if actor_staff_pk is not None else None,
+                "evidence_integrity_checked",
+                {"assessmentId": assessment_id, "evidenceId": evidence_id, "outcome": result["outcome"],
+                 "overallScore": result["overallScore"], "eventId": event_id},
+                client_ip, now,
+            )
+            row = conn.execute("SELECT * FROM evidence_integrity_assessments WHERE assessment_id = ?",
+                               (assessment_id,)).fetchone()
+            return self._format_integrity_assessment(row, public_id, set())
+
+        return self._mutate("Evidence integrity assessment", run)
+
+    def acknowledge_integrity_flag(self, public_id: str, staff_pk: int, assessment_id: str, note: str,
+                                   client_ip: str | None = None) -> dict:
+        """Supervisor+ explicitly acknowledges a flagged human-inspection assessment (append-only + hash-chained)."""
+        clean_note = (note or "").strip()
+        if not clean_note:
+            raise RuleViolation(422, "note_required", "Provide an acknowledgement note explaining your review.")
+
+        def run(conn):
+            now = utc_now()
+            case = self._locked_case(conn, public_id)
+            actor = self._actor(conn, staff_pk)
+            lc.require_role(actor, "supervisor", "acknowledge flagged repair evidence")
+            if not self._integrity_enabled(conn):
+                raise RuleViolation(404, "not_found", "Evidence integrity assessments are not enabled.")
+            arow = conn.execute(
+                "SELECT * FROM evidence_integrity_assessments WHERE complaint_pk = ? AND assessment_id = ?",
+                (case["pk"], assessment_id),
+            ).fetchone()
+            if arow is None:
+                raise RuleViolation(404, "not_found", "No integrity assessment found with that ID for this complaint.")
+            if not arow["has_inspection_flag"]:
+                raise RuleViolation(409, "not_flagged", "This assessment is not flagged for human inspection.")
+            existing = conn.execute(
+                "SELECT ack_id FROM evidence_integrity_acknowledgements WHERE assessment_pk = ? LIMIT 1",
+                (arow["pk"],),
+            ).fetchone()
+            if existing is not None:
+                return self._integrity_report(conn, case["pk"], case["id"])
+            ack_id = "ia_ack_" + secrets.token_urlsafe(10)
+            event_id = self._resolution_event(
+                conn, case["pk"], arow["round_pk"], "integrity_flag_acknowledged", "staff", actor["pk"], now,
+                note=clean_note,
+                details={
+                    "ackId": ack_id,
+                    "assessmentId": assessment_id,
+                    "evidenceId": arow["evidence_id"],
+                    "outcome": arow["outcome"],
+                },
+            )
+            conn.execute(
+                "INSERT INTO evidence_integrity_acknowledgements ("
+                "ack_id, assessment_pk, assessment_id, complaint_pk, evidence_id, round_pk, round_number, "
+                "staff_pk, note, event_id, acknowledged_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ack_id, arow["pk"], assessment_id, case["pk"], arow["evidence_id"],
+                 arow["round_pk"], arow["round_number"], actor["pk"], clean_note, event_id, now),
+            )
+            self._audit(conn, case["pk"], actor, "integrity_flag_acknowledged",
+                        {"ackId": ack_id, "assessmentId": assessment_id, "evidenceId": arow["evidence_id"],
+                         "note": clean_note, "eventId": event_id}, client_ip, now)
+            return self._integrity_report(conn, case["pk"], case["id"])
+
+        return self._mutate("Integrity flag acknowledgement", run)
+
+    def _ledger_enabled(self, conn) -> bool:
+        """True once the proof_loop_rounds/resolution_events table exists (same pattern as _wards_enabled)."""
+        if not self._has_ledger:
+            sql = ("SELECT to_regclass('resolution_events') IS NOT NULL" if self.db.backend == "postgres"
+                   else "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'resolution_events')")
+            self._has_ledger = bool(conn.execute(sql).fetchone()[0])
+        return self._has_ledger
+
+    def _wards_enabled(self, conn) -> bool:
+        """True once the ward_zone_operations tables exist. A store opened on an older schema (before
+        initialize()) keeps creating complaints without a ward decision. Checked on the caller's connection
+        (no second pooled connection); only True is cached, since the feature is never removed."""
+        if not self._has_wards:
+            sql = ("SELECT to_regclass('wards') IS NOT NULL" if self.db.backend == "postgres"
+                   else "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wards')")
+            self._has_wards = bool(conn.execute(sql).fetchone()[0])
+        return self._has_wards
+
+    def _initial_ward(self, conn, complaint_pk: int, lat, lng, now: str) -> None:
+        """GPS → ward for a new complaint, by boundary polygon only (wards.locate), recorded in the history."""
+        if not self._wards_enabled(conn):
+            return
+        boundaries = [(r["pk"], json.loads(r["boundary_geojson"])) for r in conn.execute(
+            "SELECT pk, boundary_geojson FROM wards WHERE active = 1 AND boundary_geojson IS NOT NULL")]
+        match = wd.locate(lat, lng, boundaries)
+        if match.ward_pk is not None:
+            conn.execute("UPDATE complaints SET ward_pk = ?, ward_assignment_status = ? WHERE pk = ?", (match.ward_pk, match.status, complaint_pk))
+        conn.execute(
+            "INSERT INTO ward_assignment_history (history_id, complaint_pk, from_ward_pk, to_ward_pk, method, reason, gps_lat, gps_lng, "
+            "actor_staff_pk, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?)",
+            ("wh_" + secrets.token_urlsafe(12), complaint_pk, match.ward_pk, match.status, match.reason, lat, lng, now))
+
+    # --- Master data and scope (CLI) ---
+
+    def seed_wards(self, rows: list[dict]) -> dict:
+        """Insert or update zones and wards from wards.load_seed rows. Idempotent: a second run changes
+        nothing. Testing entries are stored inactive; boundaries and the active flag of real wards are kept."""
+        now = utc_now()
+
+        def run(conn):
+            report = {"zonesInserted": 0, "zonesUpdated": 0, "wardsInserted": 0, "wardsUpdated": 0, "unchanged": 0}
+            zones: dict[int, int] = {}
+            for r in rows:
+                if r["zone_number"] in zones:
+                    continue
+                testing = int(all(x["testing"] for x in rows if x["zone_number"] == r["zone_number"]))
+                z = conn.execute("SELECT pk, name, testing FROM zones WHERE zone_number = ?", (r["zone_number"],)).fetchone()
+                if z is None:
+                    zones[r["zone_number"]] = conn.insert(
+                        "INSERT INTO zones (zone_number, name, active, testing, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (r["zone_number"], r["zone_name"], 1 - testing, testing, now, now))
+                    report["zonesInserted"] += 1
+                    continue
+                zones[r["zone_number"]] = z["pk"]
+                if (z["name"], z["testing"]) != (r["zone_name"], testing):
+                    conn.execute("UPDATE zones SET name = ?, testing = ?, active = CASE WHEN ? = 1 THEN 0 ELSE active END, updated_at = ? WHERE pk = ?",
+                                 (r["zone_name"], testing, testing, now, z["pk"]))
+                    report["zonesUpdated"] += 1
+            for r in rows:
+                testing = int(r["testing"])
+                w = conn.execute("SELECT pk, name, zone_pk, testing, active FROM wards WHERE ward_number = ?", (r["ward_number"],)).fetchone()
+                if w is None:
+                    conn.execute("INSERT INTO wards (ward_number, name, zone_pk, active, testing, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                 (r["ward_number"], r["ward_name"], zones[r["zone_number"]], 1 - testing, testing, now, now))
+                    report["wardsInserted"] += 1
+                elif (w["name"], w["zone_pk"], w["testing"]) != (r["ward_name"], zones[r["zone_number"]], testing) or (testing and w["active"]):
+                    conn.execute("UPDATE wards SET name = ?, zone_pk = ?, testing = ?, active = CASE WHEN ? = 1 THEN 0 ELSE active END, "
+                                 "updated_at = ? WHERE pk = ?", (r["ward_name"], zones[r["zone_number"]], testing, testing, now, w["pk"]))
+                    report["wardsUpdated"] += 1
+                else:
+                    report["unchanged"] += 1
+            if any(report[k] for k in ("zonesInserted", "zonesUpdated", "wardsInserted", "wardsUpdated")):
+                self._audit(conn, None, None, "wards_seeded", report, None, now)
+            return report
+        return self._mutate("Ward seed", run)
+
+    def ward_counts(self) -> dict:
+        try:
+            with closing(self._connect()) as conn:
+                r = conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM zones) AS zones, (SELECT COUNT(*) FROM zones WHERE testing = 0) AS operational_zones, "
+                    "(SELECT COUNT(*) FROM wards) AS wards, (SELECT COUNT(*) FROM wards WHERE testing = 0) AS operational_wards, "
+                    "(SELECT COUNT(*) FROM wards WHERE active = 1) AS active_wards, "
+                    "(SELECT COUNT(*) FROM wards WHERE boundary_geojson IS NOT NULL) AS with_boundary").fetchone()
+        except DB_ERRORS as exc:
+            raise StoreError("Wards could not be counted") from exc
+        return {"zones": r["zones"], "operationalZones": r["operational_zones"], "wards": r["wards"], "operationalWards": r["operational_wards"],
+                "activeWards": r["active_wards"], "withBoundary": r["with_boundary"]}
+
+    def list_wards(self, include_inactive: bool = True) -> list[dict]:
+        try:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(self._WARD_JOIN + ("" if include_inactive else " WHERE w.active = 1") +
+                                    " ORDER BY z.zone_number, w.ward_number").fetchall()
+        except DB_ERRORS as exc:
+            raise StoreError("Wards could not be read") from exc
+        return [self._ward_dict(r) for r in rows]
+
+    def import_boundaries(self, boundaries: dict[int, dict], source: str) -> dict:
+        """Store official boundary polygons by ward number (validated by wards.validate_boundary).
+        All or nothing: an unknown ward number stops the import before anything is written."""
+        now = utc_now()
+
+        def run(conn):
+            known = {r["ward_number"]: r["pk"] for r in conn.execute("SELECT pk, ward_number FROM wards")}
+            missing = sorted(set(boundaries) - set(known))
+            if missing:
+                raise RuleViolation(422, "unknown_ward", f"No ward with number(s) {', '.join(map(str, missing[:10]))}. Seed the wards first.")
+            for number, geometry in boundaries.items():
+                conn.execute("UPDATE wards SET boundary_geojson = ?, boundary_source = ?, boundary_updated_at = ?, updated_at = ? WHERE pk = ?",
+                             (json.dumps(wd.validate_boundary(geometry), separators=(",", ":")), source[:500], now, now, known[number]))
+            self._audit(conn, None, None, "ward_boundaries_imported", {"wards": len(boundaries), "source": source[:500]}, None, now)
+            return {"imported": len(boundaries)}
+        return self._mutate("Boundary import", run)
+
+    def set_staff_scope(self, username: str, scope_type: str, number: int | None, grant: bool) -> bool:
+        """Grant or revoke a supervisor's geographic scope: city-wide, a zone (by zone number) or a ward
+        (by ward number). False when the account or the zone/ward is unknown."""
+        if scope_type not in wd.SCOPE_TYPES:
+            raise RuleViolation(422, "invalid_scope", "Scope must be city, zone or ward.")
+        now = utc_now()
+
+        def run(conn):
+            staff = conn.execute("SELECT pk, role FROM staff_accounts WHERE username = ?", (username,)).fetchone()
+            if staff is None:
+                return False
+            zone_pk = ward_pk = None
+            if scope_type == "zone":
+                z = conn.execute("SELECT pk FROM zones WHERE zone_number = ?", (number,)).fetchone()
+                if z is None:
+                    return False
+                zone_pk = z["pk"]
+            elif scope_type == "ward":
+                w = conn.execute("SELECT pk FROM wards WHERE ward_number = ?", (number,)).fetchone()
+                if w is None:
+                    return False
+                ward_pk = w["pk"]
+            where = "staff_pk = ? AND scope_type = ? AND COALESCE(zone_pk, 0) = ? AND COALESCE(ward_pk, 0) = ?"
+            params = (staff["pk"], scope_type, zone_pk or 0, ward_pk or 0)
+            exists = conn.execute(f"SELECT 1 FROM staff_geographic_scope WHERE {where}", params).fetchone()
+            if grant and not exists:
+                conn.execute("INSERT INTO staff_geographic_scope (staff_pk, scope_type, zone_pk, ward_pk, created_at) VALUES (?, ?, ?, ?, ?)",
+                             (staff["pk"], scope_type, zone_pk, ward_pk, now))
+            elif not grant and exists:
+                conn.execute(f"DELETE FROM staff_geographic_scope WHERE {where}", params)
+            else:
+                return True
+            self._audit(conn, None, None, "staff_scope_granted" if grant else "staff_scope_revoked",
+                        {"username": username, "scope": scope_type, "number": number}, None, now)
+            return True
+        return self._mutate("Staff scope update", run)
+
+    def staff_scope(self, username: str) -> list[dict]:
+        try:
+            with closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT s.scope_type, z.zone_number, z.name AS zone_name, w.ward_number, w.name AS ward_name FROM staff_geographic_scope s "
+                    "JOIN staff_accounts a ON a.pk = s.staff_pk LEFT JOIN zones z ON z.pk = s.zone_pk LEFT JOIN wards w ON w.pk = s.ward_pk "
+                    "WHERE a.username = ? ORDER BY s.scope_type, z.zone_number, w.ward_number", (username,)).fetchall()
+        except DB_ERRORS as exc:
+            raise StoreError("Staff scope could not be read") from exc
+        return [{"type": r["scope_type"], "number": r["zone_number"] if r["scope_type"] == "zone" else r["ward_number"],
+                 "name": r["zone_name"] if r["scope_type"] == "zone" else r["ward_name"]} for r in rows]
+
+    # --- Supervisor reads ---
+
+    def _scope(self, conn, actor: dict) -> set[int] | None:
+        """Ward pks the actor may act on (None = city-wide). Raises 403 for anyone below supervisor."""
+        wd.require_supervisor(actor)
+        rows = [dict(r) for r in conn.execute("SELECT scope_type, zone_pk, ward_pk FROM staff_geographic_scope WHERE staff_pk = ?", (actor["pk"],))]
+        wards = [dict(r) for r in conn.execute("SELECT pk, zone_pk FROM wards")]
+        return wd.scope_wards(actor, rows, wards)
+
+    def _supervisor_read(self, staff_pk: int, what: str, fn):
+        try:
+            with closing(self._connect()) as conn:
+                actor = self._actor(conn, staff_pk)
+                return fn(conn, actor, self._scope(conn, actor))
+        except RuleViolation:
+            raise
+        except DB_ERRORS as exc:
+            raise StoreError(f"{what} could not be read") from exc
+
+    def supervisor_scope(self, staff_pk: int) -> dict:
+        """The actor's scope and the active wards in it, grouped by zone, for the ward/zone selector."""
+        def run(conn, actor, allowed):
+            rows = conn.execute(self._WARD_JOIN + " WHERE w.active = 1 ORDER BY z.zone_number, w.ward_number").fetchall()
+            zones: dict[int, dict] = {}
+            for r in rows:
+                if allowed is not None and r["pk"] not in allowed:
+                    continue
+                zone = zones.setdefault(r["zone_number"], {"number": r["zone_number"], "name": r["zone_name"], "wards": []})
+                zone["wards"].append({"number": r["ward_number"], "name": r["name"], "hasBoundary": bool(r["has_boundary"])})
+            return {"role": actor["role"], "cityWide": allowed is None, "zones": list(zones.values()),
+                    "wardCount": sum(len(z["wards"]) for z in zones.values())}
+        return self._supervisor_read(staff_pk, "Scope", run)
+
+    @staticmethod
+    def _ward_numbers_to_pks(conn, numbers: list[int]) -> dict[int, int]:
+        if not numbers:
+            return {}
+        marks = ", ".join("?" * len(numbers))
+        return {r["ward_number"]: r["pk"] for r in conn.execute(f"SELECT pk, ward_number FROM wards WHERE ward_number IN ({marks})", tuple(numbers))}
+
+    def supervisor_complaints(self, staff_pk: int, ward_numbers: list[int], category: str | None = None, status: str | None = None,
+                              min_age_days: int | None = None, max_age_days: int | None = None, unverified_ward: bool = False,
+                              limit: int = 50, offset: int = 0, contested: bool = False, flagged: bool = False) -> dict:
+        """Unresolved and contested complaints (including Disputed and Reopened; not Marked Resolved /
+        Verified Resolved / Provisionally Closed-Unverified unless requested) in the selected wards,
+        oldest first. With `unverified_ward`, complaints that have no verified ward yet. With `flagged`,
+        complaints whose latest repair evidence assessment has an unacknowledged human-inspection flag."""
+        limit = max(1, min(int(limit), STAFF_LIST_MAX))
+
+        def run(conn, actor, allowed):
+            has_ei = self._integrity_enabled(conn)
+            flagged_sql = (
+                "EXISTS (SELECT 1 FROM evidence_integrity_assessments a "
+                "WHERE a.complaint_pk = c.pk AND a.has_inspection_flag = 1 "
+                "AND a.pk = (SELECT MAX(a2.pk) FROM evidence_integrity_assessments a2 WHERE a2.evidence_pk = a.evidence_pk) "
+                "AND NOT EXISTS (SELECT 1 FROM evidence_integrity_acknowledgements ak WHERE ak.assessment_pk = a.pk))"
+                if has_ei else "0 = 1"
+            )
+            if flagged:
+                where = [flagged_sql, "c.merged_into_pk IS NULL"]
+            elif contested:
+                where = ["c.status = 'Disputed'", "c.merged_into_pk IS NULL"]
+            elif status == "Provisionally Closed-Unverified":
+                where = ["c.merged_into_pk IS NULL"]
+            else:
+                where = ["c.status NOT IN ('Marked Resolved', 'Verified Resolved', 'Provisionally Closed-Unverified')", "c.merged_into_pk IS NULL"]
+            params: list = []
+            if unverified_ward:
+                where.append("c.ward_pk IS NULL")
+            elif (contested or flagged) and not ward_numbers:
+                if allowed is not None:
+                    where.append(f"c.ward_pk IN ({', '.join('?' * len(allowed)) or 'NULL'})")
+                    params += sorted(allowed)
+            else:
+                pks = self._ward_numbers_to_pks(conn, ward_numbers)
+                unknown = sorted(set(ward_numbers) - set(pks))
+                if unknown:
+                    raise RuleViolation(422, "unknown_ward", f"No ward with number(s) {', '.join(map(str, unknown[:10]))}.")
+                for pk in pks.values():
+                    wd.require_ward_in_scope(pk, allowed, "list complaints")
+                if not pks:
+                    raise RuleViolation(422, "wards_required", "Select at least one ward.")
+                where.append(f"c.ward_pk IN ({', '.join('?' * len(pks))})")
+                params += list(pks.values())
+            if category:
+                where.append("c.category = ?")
+                params.append(category)
+            if status:
+                where.append("c.status = ?")
+                params.append(status)
+            now = datetime.now(timezone.utc)
+            if min_age_days is not None:
+                where.append("c.uploaded_at <= ?")
+                params.append(iso(now - timedelta(days=min_age_days)))
+            if max_age_days is not None:
+                where.append("c.uploaded_at >= ?")
+                params.append(iso(now - timedelta(days=max_age_days)))
+            clause = " WHERE " + " AND ".join(where)
+            total = conn.execute("SELECT COUNT(*) FROM complaints c" + clause, tuple(params)).fetchone()[0]
+            today = _today_ist()
+            rows = conn.execute(
+                "SELECT c.public_id, c.title, c.category, c.area, c.status, c.verification, c.department, c.uploaded_at, c.priority, c.due_at, "
+                "c.ward_assignment_status, c.gps_lat, c.gps_lng, w.ward_number, w.name AS ward_name, z.zone_number, z.name AS zone_name, "
+                "s.username AS assignee, s.display_name AS assignee_name, "
+                "EXISTS (SELECT 1 FROM work_orders o WHERE o.complaint_pk = c.pk AND o.status IN ('Open', 'In Progress') AND o.due_at < ?) AS order_overdue, "
+                f"{flagged_sql} AS integrity_flagged "
+                "FROM complaints c LEFT JOIN wards w ON w.pk = c.ward_pk LEFT JOIN zones z ON z.pk = w.zone_pk "
+                "LEFT JOIN staff_accounts s ON s.pk = c.assigned_staff_pk" + clause + " ORDER BY c.uploaded_at, c.pk LIMIT ? OFFSET ?",
+                (today, *params, limit, max(0, int(offset)))).fetchall()
+            items = [{
+                "id": r["public_id"], "title": r["title"], "category": r["category"], "area": r["area"], "status": r["status"],
+                "verification": r["verification"], "department": r["department"], "received": r["uploaded_at"],
+                "ageDays": max(0, (now - datetime.fromisoformat(r["uploaded_at"].replace("Z", "+00:00"))).days),
+                "priority": r["priority"], "dueAt": r["due_at"],
+                "overdue": bool((r["due_at"] and r["due_at"] < today) or r["order_overdue"]),
+                "integrityFlagged": bool(r["integrity_flagged"]),
+                "ward": {"number": r["ward_number"], "name": r["ward_name"], "zone": {"number": r["zone_number"], "name": r["zone_name"]}}
+                        if r["ward_number"] is not None else None,
+                "wardAssignmentStatus": r["ward_assignment_status"],
+                "assignee": {"username": r["assignee"], "displayName": r["assignee_name"]} if r["assignee"] else None,
+                "gps": {"lat": r["gps_lat"], "lng": r["gps_lng"]},
+            } for r in rows]
+            return {"items": items, "total": total, "limit": limit, "offset": offset}
+        return self._supervisor_read(staff_pk, "Complaints", run)
+
+    def supervisor_dashboard(self, staff_pk: int, zone_number: int | None = None, ward_number: int | None = None) -> dict:
+        """Counts from the complaints table for the actor's scope, narrowed to a zone or a ward. Merged
+        duplicates are left out (they are counted through their canonical complaint). Open = not marked
+        resolved; pending verification = marked resolved and awaiting the citizen; overdue = open with a
+        past allocation due date or a past-due open work order (IST dates)."""
+        def run(conn, actor, allowed):
+            wards = conn.execute(self._WARD_JOIN + " ORDER BY z.zone_number, w.ward_number").fetchall()
+            in_scope = [w for w in wards if allowed is None or w["pk"] in allowed]
+            level = "city"
+            if ward_number is not None:
+                in_scope = [w for w in in_scope if w["ward_number"] == ward_number]
+                if not in_scope:
+                    if any(w["ward_number"] == ward_number for w in wards):
+                        raise RuleViolation(403, "out_of_scope", "You can only view wards within your assigned wards and zones.")
+                    raise RuleViolation(404, "not_found", "No ward with that number.")
+                level = "ward"
+            elif zone_number is not None:
+                in_scope = [w for w in in_scope if w["zone_number"] == zone_number]
+                if not in_scope:
+                    if any(w["zone_number"] == zone_number for w in wards):
+                        raise RuleViolation(403, "out_of_scope", "You can only view zones within your assigned scope.")
+                    raise RuleViolation(404, "not_found", "No zone with that number.")
+                level = "zone"
+            include_unverified = allowed is None and level == "city"
+            pks = [w["pk"] for w in in_scope]
+            scope_sql = f"c.ward_pk IN ({', '.join('?' * len(pks)) or 'NULL'})"
+            if include_unverified:
+                scope_sql = f"({scope_sql} OR c.ward_pk IS NULL)"
+            today = _today_ist()
+            rows = conn.execute(
+                "SELECT c.ward_pk, c.category, c.status, c.verification, "
+                "CASE WHEN c.status NOT IN ('Marked Resolved', 'Verified Resolved', 'Provisionally Closed-Unverified') "
+                "AND ((c.due_at IS NOT NULL AND c.due_at < ?) OR EXISTS (SELECT 1 FROM work_orders o "
+                "WHERE o.complaint_pk = c.pk AND o.status IN ('Open', 'In Progress') AND o.due_at < ?)) THEN 1 ELSE 0 END AS overdue, "
+                "COUNT(*) AS n FROM complaints c WHERE c.merged_into_pk IS NULL AND " + scope_sql +
+                " GROUP BY c.ward_pk, c.category, c.status, c.verification, overdue", (today, today, *pks)).fetchall()
+
+            def blank():
+                return {"total": 0, "open": 0, "resolved": 0, "pendingVerification": 0, "overdue": 0}
+
+            def add(bucket, r):
+                n = r["n"]
+                bucket["total"] += n
+                resolved = r["status"] in ("Marked Resolved", "Verified Resolved")
+                provisional = r["status"] == "Provisionally Closed-Unverified"
+                if resolved:
+                    bucket["resolved"] += n
+                elif not provisional:
+                    bucket["open"] += n
+                if r["status"] == "Marked Resolved" and r["verification"] == "Pending Verification":
+                    bucket["pendingVerification"] += n
+                if r["overdue"]:
+                    bucket["overdue"] += n
+
+            totals, by_category, by_status = blank(), {}, {}
+            by_ward = {w["pk"]: {"number": w["ward_number"], "name": w["name"], "active": bool(w["active"]), "testing": bool(w["testing"]),
+                                 "zone": {"number": w["zone_number"], "name": w["zone_name"]}, **blank()} for w in in_scope}
+            by_zone: dict[int, dict] = {}
+            for w in in_scope:
+                by_zone.setdefault(w["zone_number"], {"number": w["zone_number"], "name": w["zone_name"], "wards": 0, **blank()})["wards"] += 1
+            unverified = blank()
+            for r in rows:
+                add(totals, r)
+                add(by_category.setdefault(r["category"], {"category": r["category"], **blank()}), r)
+                by_status[r["status"]] = by_status.get(r["status"], 0) + r["n"]
+                if r["ward_pk"] is None:
+                    add(unverified, r)
+                    continue
+                ward = by_ward[r["ward_pk"]]
+                add(ward, r)
+                add(by_zone[ward["zone"]["number"]], r)
+            # Inactive wards (the GBA testing ward) are listed only if complaints were ever placed in them.
+            wards_out = [w for w in by_ward.values() if w["active"] or w["total"]]
+            shown_zones = {w["zone"]["number"] for w in wards_out}
+            flagged_evidence = 0
+            if self._integrity_enabled(conn):
+                flagged_evidence = int(conn.execute(
+                    "SELECT COUNT(*) FROM complaints c WHERE c.merged_into_pk IS NULL AND " + scope_sql + " AND "
+                    "EXISTS (SELECT 1 FROM evidence_integrity_assessments a "
+                    "WHERE a.complaint_pk = c.pk AND a.has_inspection_flag = 1 "
+                    "AND a.pk = (SELECT MAX(a2.pk) FROM evidence_integrity_assessments a2 WHERE a2.evidence_pk = a.evidence_pk) "
+                    "AND NOT EXISTS (SELECT 1 FROM evidence_integrity_acknowledgements ak WHERE ak.assessment_pk = a.pk))",
+                    tuple(pks),
+                ).fetchone()[0])
+            return {
+                "level": level, "cityWide": allowed is None, "zone": zone_number, "ward": ward_number, "today": today, "totals": totals,
+                "unverifiedWard": unverified if include_unverified else None,
+                "closureSummary": {
+                    "markedResolvedAwaitingVerification": by_status.get("Marked Resolved", 0),
+                    "verifiedResolved": by_status.get("Verified Resolved", 0),
+                    "disputed": by_status.get("Disputed", 0),
+                    "reopened": by_status.get("Reopened", 0),
+                    "provisionallyClosedUnverified": by_status.get("Provisionally Closed-Unverified", 0),
+                    "flaggedEvidence": flagged_evidence,
+                },
+                "byStatus": [{"status": s, "count": by_status.get(s, 0)} for s in lc.STATUSES],
+                "byCategory": sorted(by_category.values(), key=lambda b: (-b["total"], b["category"])),
+                "byZone": [z for z in by_zone.values() if z["number"] in shown_zones],
+                "byWard": wards_out,
+            }
+        return self._supervisor_read(staff_pk, "Dashboard", run)
+
+    def assignable_staff(self, staff_pk: int) -> list[dict]:
+        """Active staff a supervisor can allocate to, with their departments. No credentials, no sessions."""
+        def run(conn, actor, allowed):
+            rows = conn.execute("SELECT pk, username, display_name, role FROM staff_accounts WHERE disabled_at IS NULL ORDER BY display_name").fetchall()
+            depts = {}
+            for r in conn.execute("SELECT sd.staff_pk, d.code FROM staff_departments sd JOIN departments d ON d.pk = sd.department_pk ORDER BY d.code"):
+                depts.setdefault(r["staff_pk"], []).append(r["code"])
+            return [{"username": r["username"], "displayName": r["display_name"], "role": r["role"], "departments": depts.get(r["pk"], [])} for r in rows]
+        return self._supervisor_read(staff_pk, "Staff", run)
+
+    # --- Supervisor writes ---
+
+    def set_complaint_ward(self, public_id: str, staff_pk: int, ward_number: int, reason: str, client_ip: str | None = None) -> None:
+        """Manual ward by a supervisor or admin. The target ward must be active and in the actor's scope;
+        a complaint that already has a ward can only be moved by someone whose scope covers that ward.
+        The original GPS is never changed; the history row records it with the decision."""
+        if not reason.strip():
+            raise RuleViolation(422, "reason_required", "Explain why this ward is correct (for example, what was checked on site or on the map).")
+
+        def run(conn):
+            now = utc_now()
+            case = self._locked_case(conn, public_id)
+            actor = self._actor(conn, staff_pk)
+            allowed = self._scope(conn, actor)
+            w = conn.execute("SELECT pk, active FROM wards WHERE ward_number = ?", (ward_number,)).fetchone()
+            if w is None:
+                raise RuleViolation(422, "unknown_ward", "No ward with that number.")
+            if not w["active"]:
+                raise RuleViolation(422, "inactive_ward", "That ward is not active (for example the GBA testing ward).")
+            wd.require_ward_in_scope(w["pk"], allowed, "assign complaints to wards")
+            if case["wardPk"] is not None:
+                wd.require_ward_in_scope(case["wardPk"], allowed, "move complaints out of a ward")
+            if case["wardPk"] == w["pk"] and case["wardStatus"] == "manual":
+                raise RuleViolation(409, "no_change", "The complaint is already set to that ward.")
+            conn.execute(
+                "INSERT INTO ward_assignment_history (history_id, complaint_pk, from_ward_pk, to_ward_pk, method, reason, gps_lat, gps_lng, "
+                "actor_staff_pk, created_at) VALUES (?, ?, ?, ?, 'manual', ?, ?, ?, ?, ?)",
+                ("wh_" + secrets.token_urlsafe(12), case["pk"], case["wardPk"], w["pk"], reason.strip()[:500], case["gpsLat"], case["gpsLng"],
+                 actor["pk"], now))
+            self._touch(conn, case["pk"], now, ward_pk=w["pk"], ward_assignment_status="manual")
+            before, after = self._ward_ref(conn, case["wardPk"]), self._ward_ref(conn, w["pk"])
+            self._audit(conn, case["pk"], actor, "ward_set",
+                        {"from": before and before["number"], "fromMethod": case["wardStatus"], "to": after["number"], "method": "manual",
+                         "reason": reason.strip()[:500]}, client_ip, now)
+        self._mutate("Ward assignment", run)
+
+    MAX_ALLOCATION = 100
+
+    def allocate(self, staff_pk: int, public_ids: list[str], department_code: str | None, assignee_username: str, priority: str,
+                 due_at: str | None, reason: str, note: str = "", client_ip: str | None = None) -> dict:
+        """Bulk allocation of complaints in the actor's wards to one staff member, with a priority, an
+        optional due date (IST) and an internal note. All or nothing: any refused complaint rolls back the
+        whole batch, and the error names it. Unchanged complaints are reported and not rewritten. Each
+        change writes a ward_allocations row (previous → new), the usual assignment history, audit and
+        public timeline (department only), and the note as an internal staff note."""
+        ids = sorted(set(public_ids))
+        if not ids or len(ids) > self.MAX_ALLOCATION:
+            raise RuleViolation(422, "invalid_selection", f"Select between 1 and {self.MAX_ALLOCATION} complaints.")
+        if priority not in wd.PRIORITIES:
+            raise RuleViolation(422, "invalid_priority", "Choose a valid priority.")
+        if not reason.strip():
+            raise RuleViolation(422, "reason_required", "Give a reason for this allocation.")
+
+        def run(conn):
+            now = utc_now()
+            actor = self._actor(conn, staff_pk)
+            allowed = self._scope(conn, actor)
+            assignee = self._staff_assignee(conn, assignee_username)
+            batch = "ab_" + secrets.token_urlsafe(12)
+            results = []
+            for public_id in ids:
+                case = self._locked_case(conn, public_id)
+                try:
+                    if case["wardPk"] is None:
+                        raise RuleViolation(409, "ward_required", "Set the complaint's ward before allocating it.")
+                    wd.require_ward_in_scope(case["wardPk"], allowed, "allocate complaints")
+                    code = department_code
+                    if code is None:
+                        if case["departmentPk"] is None:
+                            raise RuleViolation(422, "department_required", "Choose a department: this complaint has none yet.")
+                        code = conn.execute("SELECT code FROM departments WHERE pk = ?", (case["departmentPk"],)).fetchone()["code"]
+                    d = conn.execute("SELECT pk, code, name, active FROM departments WHERE code = ?", (code,)).fetchone()
+                    department = {"pk": d["pk"], "code": d["code"], "name": d["name"], "active": bool(d["active"])} if d else None
+                    lc.check_assignment(case, actor, department, assignee)
+                except RuleViolation as exc:
+                    raise RuleViolation(exc.status, exc.code, f"{public_id}: {exc.message}") from exc
+                before = {"departmentPk": case["departmentPk"], "assigneePk": case["assignedStaffPk"], "priority": case["priority"],
+                          "dueAt": case["dueAt"], "status": case["status"]}
+                reassign_needed = (case["departmentPk"], case["assignedStaffPk"]) != (department["pk"], assignee["pk"])
+                if not reassign_needed and (case["priority"], case["dueAt"]) == (priority, due_at) and not note.strip():
+                    results.append({"id": public_id, "outcome": "unchanged"})
+                    continue
+                kind = "reallocated" if before["departmentPk"] is not None or before["assigneePk"] is not None else "allocated"
+                if reassign_needed:
+                    self._apply_assignment(conn, case, actor, department, assignee, reason, now, client_ip)
+                self._touch(conn, case["pk"], now, priority=priority, due_at=due_at)
+                if note.strip():
+                    note_id = "sn_" + secrets.token_urlsafe(12)
+                    conn.execute("INSERT INTO staff_notes (note_id, complaint_pk, author_staff_pk, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                                 (note_id, case["pk"], actor["pk"], note.strip(), now))
+                ward = conn.execute("SELECT zone_pk FROM wards WHERE pk = ?", (case["wardPk"],)).fetchone() if case["wardPk"] else None
+                allocation_id = "al_" + secrets.token_urlsafe(12)
+                conn.execute(
+                    "INSERT INTO ward_allocations (allocation_id, batch_id, complaint_pk, ward_pk, zone_pk, kind, from_department_pk, to_department_pk, "
+                    "from_assignee_staff_pk, to_assignee_staff_pk, from_priority, to_priority, from_due_at, to_due_at, from_status, to_status, "
+                    "reason, note, actor_staff_pk, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (allocation_id, batch, case["pk"], case["wardPk"], ward["zone_pk"] if ward else None, kind, before["departmentPk"],
+                     department["pk"], before["assigneePk"], assignee["pk"], before["priority"], priority, before["dueAt"], due_at,
+                     before["status"], case["status"], reason.strip(), note.strip(), actor["pk"], now))
+                self._audit(conn, case["pk"], actor, kind,
+                            {"allocationId": allocation_id, "batch": batch, "assignee": assignee["username"], "department": department["code"],
+                             "priority": {"from": before["priority"], "to": priority}, "dueAt": {"from": before["dueAt"], "to": due_at},
+                             "status": {"from": before["status"], "to": case["status"]}, "reason": reason.strip(), "noteAdded": bool(note.strip())},
+                            client_ip, now)
+                results.append({"id": public_id, "outcome": kind, "allocationId": allocation_id, "status": case["status"]})
+            return {"batch": batch, "results": results,
+                    "changed": sum(1 for r in results if r["outcome"] != "unchanged"), "unchanged": sum(1 for r in results if r["outcome"] == "unchanged")}
+        return self._mutate("Allocation", run)
+
+    def allocation_history(self, staff_pk: int, public_id: str) -> list[dict] | None:
+        def run(conn, actor, allowed):
+            case = self._case(conn, public_id)
+            if case is None:
+                return None
+            if case["wardPk"] is not None:
+                wd.require_ward_in_scope(case["wardPk"], allowed, "view this complaint's allocations")
+            return self._allocations(conn, case["pk"])
+        return self._supervisor_read(staff_pk, "Allocations", run)
+
+    @staticmethod
+    def _allocations(conn, complaint_pk: int) -> list[dict]:
+        rows = conn.execute(
+            "SELECT a.allocation_id, a.batch_id, a.kind, w.ward_number, z.zone_number, fd.code AS from_department, td.code AS to_department, "
+            "fs.username AS from_assignee, ts.username AS to_assignee, a.from_priority, a.to_priority, a.from_due_at, a.to_due_at, "
+            "a.from_status, a.to_status, a.reason, a.note, s.username AS actor, a.created_at FROM ward_allocations a "
+            "LEFT JOIN wards w ON w.pk = a.ward_pk LEFT JOIN zones z ON z.pk = a.zone_pk LEFT JOIN departments fd ON fd.pk = a.from_department_pk "
+            "JOIN departments td ON td.pk = a.to_department_pk LEFT JOIN staff_accounts fs ON fs.pk = a.from_assignee_staff_pk "
+            "LEFT JOIN staff_accounts ts ON ts.pk = a.to_assignee_staff_pk JOIN staff_accounts s ON s.pk = a.actor_staff_pk "
+            "WHERE a.complaint_pk = ? ORDER BY a.pk", (complaint_pk,)).fetchall()
+        return [{"id": r["allocation_id"], "batch": r["batch_id"], "kind": r["kind"], "ward": r["ward_number"], "zone": r["zone_number"],
+                 "from": {"department": r["from_department"], "assignee": r["from_assignee"], "priority": r["from_priority"],
+                          "dueAt": r["from_due_at"], "status": r["from_status"]},
+                 "to": {"department": r["to_department"], "assignee": r["to_assignee"], "priority": r["to_priority"],
+                        "dueAt": r["to_due_at"], "status": r["to_status"]},
+                 "reason": r["reason"], "note": r["note"], "by": r["actor"], "at": r["created_at"]} for r in rows]
+
+    def _ward_management(self, conn, case: dict) -> dict:
+        history = conn.execute(
+            "SELECT h.history_id, fw.ward_number AS from_ward, tw.ward_number AS to_ward, h.method, h.reason, h.gps_lat, h.gps_lng, "
+            "a.username AS actor, h.created_at FROM ward_assignment_history h LEFT JOIN wards fw ON fw.pk = h.from_ward_pk "
+            "LEFT JOIN wards tw ON tw.pk = h.to_ward_pk LEFT JOIN staff_accounts a ON a.pk = h.actor_staff_pk "
+            "WHERE h.complaint_pk = ? ORDER BY h.pk", (case["pk"],)).fetchall()
+        return {
+            "ward": self._ward_ref(conn, case["wardPk"]), "wardAssignmentStatus": case["wardStatus"],
+            "priority": case["priority"], "dueAt": case["dueAt"],
+            "wardHistory": [{"id": h["history_id"], "from": h["from_ward"], "to": h["to_ward"], "method": h["method"], "reason": h["reason"],
+                             "gps": {"lat": h["gps_lat"], "lng": h["gps_lng"]}, "by": h["actor"], "at": h["created_at"]} for h in history],
+            "allocations": self._allocations(conn, case["pk"]),
+        }
 
 
 def _today_ist() -> str:

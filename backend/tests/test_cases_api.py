@@ -112,11 +112,13 @@ def respond(api, cid, claim, response, expect=200):
 
 
 def resolve_flow(api, staff, cid):
-    """Supervisor assigns to roads/asha; asha creates, starts and completes a work order, then marks it resolved."""
+    """Supervisor assigns to roads/asha; asha creates, starts, attaches repair evidence and completes a work order, then marks it resolved."""
     assign(api, staff["ravi"], cid, assignee="asha")
     case = act(api, staff["asha"], f"/complaints/{cid}/work-orders", {"team": "Ward 4 road crew", "description": "Fill pothole", "dueAt": "2099-01-31"}, 201)
     wo = case["workOrders"][0]["id"]
     act(api, staff["asha"], f"/work-orders/{wo}/transitions", {"to": "In Progress", "expectedStatus": "Open"})
+    up = api.post(f"{API}/staff/work-orders/{wo}/evidence", files={"file": ("after.jpg", JPEG, "image/jpeg")}, headers=staff["asha"])
+    assert up.status_code == 201, up.text
     act(api, staff["asha"], f"/work-orders/{wo}/transitions", {"to": "Completed", "expectedStatus": "In Progress", "note": "Filled and compacted"})
     return move(api, staff["asha"], cid, "Marked Resolved", "In Progress", "Pothole filled on 30 October."), wo
 
@@ -146,10 +148,13 @@ def test_full_lifecycle_journey_with_audit(api, staff):
     case = move(api, staff["asha"], cid, "Marked Resolved", "In Progress", "Pothole filled.")
     assert case["status"] == "Marked Resolved" and case["verification"] == "Pending Verification"
 
-    assert respond(api, cid, receipt["claim"], "Appears Resolved") == {"verification": "Citizen Confirmed", "changed": True}
+    assert respond(api, cid, receipt["claim"], "Appears Resolved") == {
+        "verification": "Citizen Confirmed", "status": "Verified Resolved", "changed": True,
+        "roundNumber": 1, "disputeReasonCode": None,
+    }
     pub = public(api, cid)
-    assert pub["status"] == "Marked Resolved" and pub["verification"] == "Citizen Confirmed"
-    assert [e["type"] for e in pub["verificationLog"]] == ["response"] and pub["verificationLog"][0]["actor"] == "Citizen"
+    assert pub["status"] == "Verified Resolved" and pub["verification"] == "Citizen Confirmed"
+    assert [e["type"] for e in pub["verificationLog"]] == ["state", "response"] and pub["verificationLog"][1]["actor"] == "Citizen"
     assert [(t["status"], t["text"]) for t in pub["timeline"]] == [
         ("Submitted", "Report received by the Namma CivicLens API."),
         ("Assigned", "Assigned to Road maintenance."),
@@ -158,12 +163,13 @@ def test_full_lifecycle_journey_with_audit(api, staff):
         ("In Progress", "After-repair evidence was attached for review."),
         ("In Progress", "Work completed by Ward 4 road crew."),
         ("Marked Resolved", "Pothole filled."),
+        ("Verified Resolved", "Repair confirmed by complainant (submitted repair evidence + complainant confirmation; forensic and neighbourhood checks pending)."),
     ], "one public entry per event, no duplicates when an action also moves the status"
 
     audit = api.get(f"{API}/staff/complaints/{cid}/audit", headers=staff["ravi"]).json()
     actions = [e["action"] for e in reversed(audit)]
     assert actions == ["assigned", "status_changed", "work_order_created", "work_order_started", "status_changed",
-                       "repair_evidence_added", "work_order_completed", "status_changed", "citizen_response"]
+                       "repair_evidence_added", "evidence_integrity_checked", "work_order_completed", "status_changed", "citizen_response"]
     assert audit[0]["actorType"] == "citizen" and audit[0]["actor"] is None
     assert audit[-1]["actor"] == "ravi" and audit[-1]["details"]["to"] == {"department": "roads", "assignee": "asha"}
 
@@ -185,8 +191,8 @@ def test_after_repair_evidence_is_streamed_to_staff_and_logged(api, staff, evide
 
 def test_invalid_transitions_explanations_and_stale_state(api, staff):
     cid = report(api)["id"]
-    move(api, staff["ravi"], cid, "Marked Resolved", "Submitted", "skip", expect=409)
-    move(api, staff["ravi"], cid, "In Progress", "Submitted", expect=409)
+    move(api, staff["ravi"], cid, "Marked Resolved", "Submitted", "skip", expect=403)
+    move(api, staff["ravi"], cid, "In Progress", "Submitted", expect=403)
     move(api, staff["ravi"], cid, "Under Review", "Under Review", expect=409)  # stale expectedStatus
     r = api.post(f"{API}/staff/complaints/{cid}/transitions", json={"to": "Closed", "expectedStatus": "Submitted"}, headers=staff["ravi"])
     assert r.status_code == 422
@@ -302,13 +308,13 @@ def test_internal_notes_and_staff_identities_never_reach_the_public(api, staff):
     act(api, staff["ravi"], f"/complaints/{cid}/updates", {"text": "Inspection scheduled for Monday.", "kind": "department_response"}, 201)
     resolve_flow(api, staff, cid)
     respond(api, cid, receipt["claim"], "Still Present")
-    act(api, staff["ravi"], f"/complaints/{cid}/reinspections", {"note": "Citizen dispute; send inspector", "expectedStatus": "Marked Resolved"})
+    act(api, staff["ravi"], f"/complaints/{cid}/dispute-decision", {"decision": "uphold", "reason": "Citizen dispute; send inspector", "expectedStatus": "Disputed"})
     raw = json.dumps(public(api, cid))
-    for secret in (SECRET_NOTE, "Asha", "asha", "Ravi", "ravi", "Staffname", "Filled and compacted", "wo_", "ev_", "sn_", "au_",
+    for secret in (SECRET_NOTE, "Asha", "asha", "Ravi", "ravi", "Staffname", "Filled and compacted", "wo_", "ev_", "sn_", "au_", "rr_", "re_",
                    receipt["claim"], str(payload()["gps"]["lat"])):
         assert secret not in raw, secret
     pub = public(api, cid)
-    assert set(pub) == {"id", "category", "area", "status", "verification", "department", "updated", "timeline", "verificationLog", "mergedInto"}
+    assert set(pub) == {"id", "category", "area", "status", "verification", "department", "updated", "timeline", "verificationLog", "publicEvidence", "witnessSummary", "resolutionRounds", "integritySummary", "mergedInto"}
     assert "Inspection scheduled for Monday." in [t["text"] for t in pub["timeline"]]
     assert {e["actor"] for e in pub["verificationLog"]} <= {"Citizen", "Civic team"}
     staff_view = api.get(f"{API}/staff/complaints/{cid}", headers=staff["ravi"]).json()
@@ -322,23 +328,42 @@ def test_citizen_verification_dispute_reinspection_and_new_round(api, staff):
     receipt = report(api)
     cid, claim = receipt["id"], receipt["claim"]
     respond(api, cid, claim, "Appears Resolved", expect=409)          # not resolved yet
-    assert respond(api, cid, claim, "Still Present") == {"verification": "Pending Verification", "changed": False}
+    assert respond(api, cid, claim, "Still Present") == {
+        "verification": "Pending Verification", "status": "Submitted", "changed": False,
+        "roundNumber": None, "disputeReasonCode": None,
+    }
     resolve_flow(api, staff, cid)
-    assert respond(api, cid, claim, "Still Present") == {"verification": "Disputed", "changed": True}
+    disputed = respond(api, cid, claim, "Still Present")
+    assert disputed == {
+        "verification": "Disputed", "status": "Disputed", "changed": True,
+        "roundNumber": 1, "disputeReasonCode": "still_unresolved",
+    }
     assert respond(api, cid, claim, "Cannot Confirm")["changed"] is False
-    assert public(api, cid)["status"] == "Marked Resolved", "citizen responses never change the lifecycle"
+    assert public(api, cid)["status"] == "Disputed", "citizen dispute moves the complaint out of Marked Resolved"
 
-    case = act(api, staff["ravi"], f"/complaints/{cid}/reinspections",
-               {"note": "Pothole reopened after rain", "reopen": True, "expectedStatus": "Marked Resolved"})
-    assert case["status"] == "In Progress" and case["verification"] == "Reinspection Required"
-    act(api, staff["ravi"], f"/complaints/{cid}/reinspections", {"note": "again", "expectedStatus": "In Progress"}, 409)
-    case = move(api, staff["asha"], cid, "Marked Resolved", "In Progress", "Re-laid the patch.")
+    # Reinspection route is rejected on a disputed closure; supervisor must decide the dispute.
+    act(api, staff["ravi"], f"/complaints/{cid}/reinspections",
+        {"note": "Pothole reopened after rain", "reopen": True, "expectedStatus": "Disputed"}, 409)
+    case = act(api, staff["ravi"], f"/complaints/{cid}/dispute-decision",
+               {"decision": "uphold", "reason": "Pothole reopened after rain", "expectedStatus": "Disputed"})
+    assert case["status"] == "Reopened" and case["verification"] == "Reinspection Required"
+    case = move(api, staff["asha"], cid, "Marked Resolved", "Reopened", "Re-laid the patch.")
     assert case["verification"] == "Pending Verification", "resolving again opens a new verification round"
-    assert respond(api, cid, claim, "Appears Resolved")["verification"] == "Citizen Confirmed"
+    assert len(case["resolutionRounds"]) == 2
+    assert case["resolutionRounds"][0]["disputeReasonCode"] == "still_unresolved"
+    assert case["resolutionRounds"][0]["supervisorDecision"] == "uphold"
+    confirmed = respond(api, cid, claim, "Appears Resolved")
+    assert confirmed["verification"] == "Citizen Confirmed" and confirmed["status"] == "Verified Resolved"
     log = public(api, cid)["verificationLog"]
     assert [(e["type"], e.get("response"), e["to"]) for e in log] == [
-        ("response", "Still Present", None), ("response", "Still Present", "Disputed"), ("response", "Cannot Confirm", None),
-        ("state", None, "Reinspection Required"), ("state", None, "Pending Verification"), ("response", "Appears Resolved", "Citizen Confirmed")]
+        ("response", "Still Present", None),
+        ("state", None, "Pending Verification"),
+        ("response", "Still Present", "Disputed"),
+        ("response", "Cannot Confirm", None),
+        ("state", None, "Reinspection Required"),
+        ("state", None, "Pending Verification"),
+        ("response", "Appears Resolved", "Citizen Confirmed"),
+    ]
 
 
 def test_citizen_responses_need_the_claim_code(api, staff):
@@ -440,3 +465,222 @@ def test_existing_submission_tracking_and_public_shape_are_unchanged(api):
     pub = public(api, receipt["id"])
     assert pub["status"] == "Submitted" and pub["verification"] == "Pending Verification" and pub["department"] == "Awaiting civic review"
     assert pub["timeline"] == [{"status": "Submitted", "text": "Report received by the Namma CivicLens API.", "date": pub["timeline"][0]["date"]}]
+
+
+def test_direct_repair_upload_publication_and_reopening(api, staff):
+    receipt = report(api, shareEvidence=True)
+    cid = receipt['id']
+    url = f'{API}/staff/complaints/{cid}/repair-evidence'
+    assert api.post(url, files={'file': ('repair.jpg', JPEG, 'image/jpeg')}).status_code == 401
+    upload = api.post(url, files={'file': ('repair.jpg', JPEG, 'image/jpeg')}, headers=staff['asha'])
+    assert upload.status_code == 201, upload.text
+    eid = upload.json()['evidenceId']
+    case = api.get(f'{API}/staff/complaints/{cid}', headers=staff['asha']).json()
+    assert case['workOrders'] == [], 'direct evidence must not manufacture a work order'
+    assert case['repairEvidence'][0]['evidenceId'] == eid
+    # Task 1C.2: original complaint photos are never exposed publicly, even when shareEvidence=True.
+    original_id = case['evidence']['evidenceId']
+    assert public(api, cid)['publicEvidence'] == []
+    assert api.get(f'{API}/complaints/{cid}/public-evidence/{original_id}').status_code == 404
+    public_url = f'{API}/complaints/{cid}/public-evidence/{eid}'
+    assert api.get(public_url).status_code == 404, 'unfinished repair is not public'
+    private_url = f'{API}/staff/complaints/{cid}/repair-evidence/{eid}'
+    assert api.get(private_url, headers=staff['asha']).content == JPEG
+    # Admin can correct any operational stage, but must explain and use the latest version.
+    move(api, staff['meera'], cid, 'Marked Resolved', 'Submitted', 'Repair inspected and completed.')
+    media = public(api, cid)['publicEvidence']
+    assert [e['phase'] for e in media] == ['after']
+    assert set(media[0]) == {'evidenceId', 'phase', 'mediaType', 'uploadedAt'}
+    got = api.get(public_url)
+    assert got.status_code == 200 and got.content == JPEG
+    assert got.headers['cache-control'] == 'no-store, private'
+    move(api, staff['meera'], cid, 'Under Construction', 'Marked Resolved', 'Repair failed inspection; reopening.')
+    assert api.get(public_url).status_code == 404, 'publication must be rechecked after reopening'
+    assert public(api, cid)['publicEvidence'] == []
+
+
+def test_private_original_and_other_case_evidence_cannot_be_published(api, staff):
+    cid = report(api, shareEvidence=False)['id']
+    assign(api, staff['ravi'], cid)
+    url = f'{API}/staff/complaints/{cid}/repair-evidence'
+    assert api.post(url, files={'file': ('repair.jpg', JPEG, 'image/jpeg')}, headers=staff['bilal']).status_code == 403
+    upload = api.post(url, files={'file': ('repair.jpg', JPEG, 'image/jpeg')}, headers=staff['asha'])
+    assert upload.status_code == 201
+    case = api.get(f'{API}/staff/complaints/{cid}', headers=staff['asha']).json()
+    original = case['evidence']['evidenceId']
+    move(api, staff['meera'], cid, 'Marked Resolved', 'Assigned', 'Inspected by administrator.')
+    assert [e['phase'] for e in public(api, cid)['publicEvidence']] == ['after']
+    assert api.get(f'{API}/complaints/{cid}/public-evidence/{original}').status_code == 404
+    other = report(api)['id']
+    eid = upload.json()['evidenceId']
+    assert api.get(f'{API}/complaints/{other}/public-evidence/{eid}').status_code == 404
+    assert api.post(url, files={'file': ('video.webm', WEBM, 'video/webm')}, headers=staff['asha']).status_code == 422
+
+
+def test_extended_stages_persist_and_keep_citizen_verification_independent(api, staff):
+    cid = report(api)['id']
+    assign(api, staff['ravi'], cid)
+    up = api.post(f'{API}/staff/complaints/{cid}/repair-evidence', files={'file': ('repair.jpg', JPEG, 'image/jpeg')}, headers=staff['asha'])
+    assert up.status_code == 201, up.text
+    current = 'Assigned'
+    for stage in ['Under Construction', 'On Hold', 'In Progress', 'Work Completed', 'Verification In Progress', 'Marked Resolved']:
+        moved = move(api, staff['asha'], cid, stage, current, 'Progress checked on site.')
+        assert moved['status'] == stage
+        assert public(api, cid)['status'] == stage
+        assert moved['verification'] == 'Pending Verification'
+        current = stage
+    move(api, staff['asha'], cid, 'Under Construction', current, 'Reopen', expect=403)
+
+
+def test_repair_evidence_geotagging_direct_and_work_order(api, staff):
+    rep = report(api)
+    cid = rep["id"]
+    assign(api, staff["ravi"], cid, assignee="asha")
+
+    # 1. Direct case repair upload with full GPS metadata
+    gps_data = {
+        "lat": "12.9716",
+        "lng": "77.5946",
+        "accuracy": "15.5",
+        "source": "Browser GPS",
+        "sourceType": "gps",
+        "timestamp": "2026-10-30T10:00:00.000Z",
+        "address": "MG Road, Bengaluru",
+        "capturedAt": "2026-10-30T09:59:55.000Z"
+    }
+    res = api.post(
+        f"{API}/staff/complaints/{cid}/repair-evidence",
+        data=gps_data,
+        files={"file": ("repair.jpg", JPEG, "image/jpeg")},
+        headers=staff["asha"]
+    )
+    assert res.status_code == 201, res.text
+    direct_eid = res.json()["evidenceId"]
+
+    # 2. Check staff complaint retrieval returns GPS metadata on repairEvidence
+    case_res = api.get(f"{API}/staff/complaints/{cid}", headers=staff["asha"])
+    assert case_res.status_code == 200
+    case = case_res.json()
+    assert len(case["repairEvidence"]) == 1
+    ev = case["repairEvidence"][0]
+    assert ev["evidenceId"] == direct_eid
+    assert ev["capturedAt"] == "2026-10-30T09:59:55.000Z"
+    assert ev["gps"] is not None
+    assert ev["gps"]["lat"] == 12.9716
+    assert ev["gps"]["lng"] == 77.5946
+    assert ev["gps"]["accuracy"] == 15.5
+    assert ev["gps"]["source"] == "Browser GPS"
+    assert ev["gps"]["sourceType"] == "gps"
+    assert ev["gps"]["address"] == "MG Road, Bengaluru"
+
+    # 3. Create a work order and upload repair evidence with GPS
+    case = act(api, staff["asha"], f"/complaints/{cid}/work-orders", {"team": "Ward 4 crew", "dueAt": "2099-01-31"}, 201)
+    wo_id = case["workOrders"][0]["id"]
+    act(api, staff["asha"], f"/work-orders/{wo_id}/transitions", {"to": "In Progress", "expectedStatus": "Open"})
+
+    wo_gps_data = {
+        "lat": "12.9720",
+        "lng": "77.5950",
+        "accuracy": "10.0",
+        "source": "EXIF",
+        "sourceType": "gps",
+        "timestamp": "2026-10-30T10:15:00.000Z",
+        "capturedAt": "2026-10-30T10:14:50.000Z"
+    }
+    wo_up = api.post(
+        f"{API}/staff/work-orders/{wo_id}/evidence",
+        data=wo_gps_data,
+        files={"file": ("wo_repair.jpg", JPEG, "image/jpeg")},
+        headers=staff["asha"]
+    )
+    assert wo_up.status_code == 201, wo_up.text
+    wo_eid = wo_up.json()["evidenceId"]
+
+    # 4. Check work order evidence list has gps
+    case_res2 = api.get(f"{API}/staff/complaints/{cid}", headers=staff["asha"])
+    order = case_res2.json()["workOrders"][0]
+    after_evs = [e for e in order["evidence"] if e["phase"] == "after"]
+    assert len(after_evs) == 1
+    assert after_evs[0]["evidenceId"] == wo_eid
+    assert after_evs[0]["capturedAt"] == "2026-10-30T10:14:50.000Z"
+    assert after_evs[0]["gps"]["lat"] == 12.9720
+    assert after_evs[0]["gps"]["lng"] == 77.5950
+    assert after_evs[0]["gps"]["accuracy"] == 10.0
+
+    # 5. Public evidence after resolution does NOT leak coordinates or addresses
+    act(api, staff["asha"], f"/work-orders/{wo_id}/transitions", {"to": "Completed", "expectedStatus": "In Progress", "note": "All done"})
+    act(api, staff["meera"], f"/complaints/{cid}/transitions", {"to": "Marked Resolved", "expectedStatus": "In Progress", "explanation": "Inspected"})
+
+    pub = public(api, cid)
+    pub_ev = pub["publicEvidence"]
+    assert len(pub_ev) >= 2
+    for p in pub_ev:
+        assert "lat" not in p
+        assert "lng" not in p
+        assert "gps" not in p
+        assert "address" not in p
+        assert "storageKey" not in p
+
+
+def test_repair_evidence_gps_validation(api, staff):
+    rep = report(api)
+    cid = rep["id"]
+    assign(api, staff["ravi"], cid, assignee="asha")
+
+    # Invalid lat > 90
+    bad_lat = api.post(
+        f"{API}/staff/complaints/{cid}/repair-evidence",
+        data={"lat": "95.0", "lng": "77.0"},
+        files={"file": ("repair.jpg", JPEG, "image/jpeg")},
+        headers=staff["asha"]
+    )
+    assert bad_lat.status_code == 422
+    assert "out of range" in bad_lat.text
+
+    # Invalid lng < -180
+    bad_lng = api.post(
+        f"{API}/staff/complaints/{cid}/repair-evidence",
+        data={"lat": "13.0", "lng": "-185.0"},
+        files={"file": ("repair.jpg", JPEG, "image/jpeg")},
+        headers=staff["asha"]
+    )
+    assert bad_lng.status_code == 422
+    assert "out of range" in bad_lng.text
+
+    # Negative accuracy
+    bad_acc = api.post(
+        f"{API}/staff/complaints/{cid}/repair-evidence",
+        data={"lat": "13.0", "lng": "77.0", "accuracy": "-5"},
+        files={"file": ("repair.jpg", JPEG, "image/jpeg")},
+        headers=staff["asha"]
+    )
+    assert bad_acc.status_code == 422
+
+    # Invalid sourceType
+    bad_src = api.post(
+        f"{API}/staff/complaints/{cid}/repair-evidence",
+        data={"lat": "13.0", "lng": "77.0", "sourceType": "telepathy"},
+        files={"file": ("repair.jpg", JPEG, "image/jpeg")},
+        headers=staff["asha"]
+    )
+    assert bad_src.status_code == 422
+
+
+def test_gallery_upload_without_gps_is_accepted_as_unverified(api, staff):
+    rep = report(api)
+    cid = rep["id"]
+    assign(api, staff["ravi"], cid, assignee="asha")
+
+    # Upload with no GPS data (gallery upload without EXIF)
+    res = api.post(
+        f"{API}/staff/complaints/{cid}/repair-evidence",
+        files={"file": ("repair.jpg", JPEG, "image/jpeg")},
+        headers=staff["asha"]
+    )
+    assert res.status_code == 201
+    eid = res.json()["evidenceId"]
+
+    case = api.get(f"{API}/staff/complaints/{cid}", headers=staff["asha"]).json()
+    ev = next(e for e in case["repairEvidence"] if e["evidenceId"] == eid)
+    assert ev["gps"] is None
+    assert ev["capturedAt"] is None

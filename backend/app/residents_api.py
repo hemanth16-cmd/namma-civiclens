@@ -13,11 +13,14 @@ from .auth import _DUMMY_HASH
 from .claims import verify_claim_code
 from .complaints import PUBLIC_ID_PATTERN
 from .errors import ApiProblem
-from .models import (ClaimRequest, ClaimResult, ResidentComplaint, ResidentComplaintList, ResidentIdentity, ResidentPreferences,
-                     ResidentProfileUpdate, ResidentRegister, ResidentSessionOut, ResidentSignIn)
+from .models import (CitizenResponseOut, ClaimRequest, ClaimResult, ResidentCitizenResponseIn, ResidentComplaint,
+                     ResidentComplaintList, ResidentIdentity, ResidentPreferences, ResidentProfileUpdate,
+                     ResidentRegister, ResidentSessionOut, ResidentSignIn)
 from .ratelimit import client_ip, enforce
 from .resident_auth import (current_resident, email_problem, hash_password, new_session, normalise_email, password_problem,
                             resident_identity, sign_in)
+from .cases_api import EVIDENCE_ID
+from .staff_api import stream_evidence
 from .store import ResidentExists
 
 router = APIRouter(prefix="/residents", tags=["residents"])
@@ -94,6 +97,28 @@ def my_complaint(public_id: str, request: Request, response: Response, resident:
         raise ApiProblem(404, "not_found", "None of your complaints has that ID.")
     _no_store(response)
     return record
+
+
+@router.post("/me/complaints/{public_id}/citizen-responses", response_model=CitizenResponseOut)
+def my_complaint_response(public_id: str, payload: ResidentCitizenResponseIn, request: Request, response: Response,
+                          resident: dict = Depends(current_resident)) -> dict:
+    """Confirm, dispute (with reason code), or mark cannot-confirm on a complaint owned by this resident."""
+    enforce(request, "citizen_response_per_ip", "ip")
+    store = request.app.state.store
+    if not PUBLIC_ID_PATTERN.fullmatch(public_id) or store.owner_of(public_id) != resident["pk"]:
+        raise ApiProblem(404, "not_found", "None of your complaints has that ID.")
+    enforce(request, "citizen_response_per_complaint", public_id)
+    _no_store(response)
+    return store.citizen_response(
+        public_id,
+        payload.response,
+        client_ip(request, request.app.state.rate_limit_settings.trusted_proxies),
+        reason_code=payload.reasonCode,
+        note=payload.note,
+        via="resident_session",
+        resident_id=resident["residentId"],
+    )
+
 
 
 @router.post("/me/claims", response_model=ClaimResult)

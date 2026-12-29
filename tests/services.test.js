@@ -37,6 +37,7 @@ test('report lifecycle persists, public projection strips secrets, verification 
   assert.equal(pub.area, 'Yelahanka', 'public view shows only the neighbourhood');
   await assert.rejects(api.claim(r.id, 'wrong-code', owner.email));
   await api.claim(r.id, r.claim, owner.email);
+  await api.addRepair(admin, r.id, {blob: new Blob(['repair-bytes'], {type: 'image/jpeg'}), shared: true});
   await api.updateCase(admin, r.id, {status: 'Marked Resolved', internal: 'private team note', publicText: 'Repair recorded'});
   const after = await api.publicRecord(r.id);
   assert.equal(after.status, 'Marked Resolved');
@@ -105,10 +106,11 @@ test('repair history is append-only: a later repair never erases an earlier reco
 test('citizen responses keep lifecycle separate, record disputes and recurrence, and never overwrite a dispute with pending', async () => {
   const r = await api.create(newReport(), new Blob(['before']));
   await assert.rejects(api.citizenResponse(owner, r.id, 'Appears Resolved'), /after the civic team marks/);
+  await api.addRepair(admin, r.id, {blob: new Blob(['repair-bytes'], {type: 'image/jpeg'}), shared: true});
   await api.updateCase(admin, r.id, {status: 'Marked Resolved'});
-  await api.citizenResponse(neighbour, r.id, 'Still Present');
+  await api.citizenResponse(neighbour, r.id, 'Still Present', {reasonCode: 'still_unresolved'});
   let d = await api.detail(r.id, admin);
-  assert.equal(d.status, 'Marked Resolved');
+  assert.equal(d.status, 'Disputed');
   assert.equal(d.verification, 'Disputed');
   assert.equal(d.recurrence, 1);
   await api.citizenResponse(neighbour, r.id, 'Cannot Confirm');
@@ -120,6 +122,7 @@ test('citizen responses keep lifecycle separate, record disputes and recurrence,
 
 test('reinspection keeps the dispute history and the map shows the case as unresolved', async () => {
   const r = await api.create(newReport(), new Blob(['before']));
+  await api.addRepair(admin, r.id, {blob: new Blob(['repair-bytes'], {type: 'image/jpeg'}), shared: true});
   await api.updateCase(admin, r.id, {status: 'Marked Resolved'});
   await api.requestReinspection(admin, r.id, 'Inspection needed after complaint.');
   const d = await api.detail(r.id, admin);
@@ -193,7 +196,7 @@ test('categories have distinct symbols and disputed resolutions remain red', asy
   assert.equal(rs({status: 'In Progress', verification: 'Pending Verification'}).solved, false);
   assert.match(markerSVG('Potholes', true), /#21835B/);
   assert.match(markerSVG('Garbage accumulation', false), /#D34F48/);
-  assert.equal(verificationStates.length, 4);
+  assert.equal(verificationStates.length, 5);
 });
 
 test('public tracking of the sample record never exposes restricted fields', async () => {

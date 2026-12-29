@@ -20,15 +20,32 @@ const CATEGORY_PATHS = {
 const FALLBACK = CATEGORY_PATHS['Other civic issues'];
 
 /**
- * Resolution state. Green only when the administration has marked the case resolved AND no
- * citizen dispute or reinspection request is open. Verification is always shown separately.
+ * Resolution state. Distinguishes Submitted/In progress, Marked resolved (awaiting verification),
+ * Verified resolved, Disputed, Reopened, and Provisionally closed-unverified. Green only when marked
+ * resolved or verified with no open dispute/recheck and not provisionally unverified.
  */
 export function resolutionState(r) {
-  const solved = r.status === 'Marked Resolved' && !['Disputed', 'Reinspection Required'].includes(r.verification);
+  if (r.status === 'Verified Resolved') {
+    return {solved: true, color: RESOLVED_COLOR, label: 'Verified resolved', className: 'resolved'};
+  }
+  if (r.status === 'Disputed') {
+    return {solved: false, color: UNRESOLVED_COLOR, label: 'Disputed — awaiting supervisor decision', className: 'unresolved'};
+  }
+  if (r.status === 'Reopened') {
+    return {solved: false, color: UNRESOLVED_COLOR, label: 'Reopened — dispute upheld', className: 'unresolved'};
+  }
+  if (r.status === 'Provisionally Closed-Unverified') {
+    return {solved: false, color: UNRESOLVED_COLOR, label: 'Provisionally closed-unverified (no citizen response)', className: 'unresolved'};
+  }
+  const solved = r.status === 'Marked Resolved' && !['Disputed', 'Reinspection Required', 'Unconfirmed'].includes(r.verification);
   return {
     solved,
     color: solved ? RESOLVED_COLOR : UNRESOLVED_COLOR,
-    label: solved ? 'Marked resolved' : (r.status === 'Marked Resolved' ? 'Resolved but disputed or awaiting reinspection' : 'Unresolved'),
+    label: solved
+      ? 'Marked resolved (claimed, awaiting verification)'
+      : (r.status === 'Marked Resolved'
+        ? (r.verification === 'Unconfirmed' ? 'Provisionally closed-unverified (no citizen response)' : 'Resolved but disputed or awaiting reinspection')
+        : 'Submitted / In progress'),
     className: solved ? 'resolved' : 'unresolved'
   };
 }

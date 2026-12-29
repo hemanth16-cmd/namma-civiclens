@@ -4,13 +4,18 @@
 // The server decides what each person may do (allowedActions); this page only offers those actions and
 // re-reads the case after every change. Private evidence opens on request because every view is logged.
 import {esc, assessPriority} from '../services.js';
-import {icon, categoryIcon, resolutionState, workspaceShell, heading, btn, statusPill, verificationPill, priorityPill, notice, panel, panelHead, toast, fmtDate, fmtDateTime, openLightbox, empty, pill} from '../ui.js';
-import {setSession} from '../state.js';
+import {icon, categoryIcon, resolutionState, workspaceShell, heading, btn, statusPill, verificationPill, witnessSummaryPanel, priorityPill, notice, panel, panelHead, toast, fmtDate, fmtDateTime, openLightbox, empty, pill, coords} from '../ui.js';
+import {inspectJpegFile} from '../exif.js';
+import {distanceM} from '../address-service.js';
+import {renderStampedPhoto, evidenceRef} from '../photo-stamp.js';
+import {setSession, addCleanup} from '../state.js';
 import {navigate, rerender} from '../router.js';
 import {ApiError} from '../api-client.js';
 import {staffSession} from '../staff-session.js';
 import {serverClient} from '../server-records.js';
+import {mountRepairCapture} from './repair-capture.js';
 import {figure, geoBlock, labelOf, objectURL} from './issue.js';
+import {aiSections, mountAiPanels, overlayDetections} from './staff-ai.js';
 
 const $ = id => document.getElementById(id);
 const can = (r, action) => r.allowedActions.some(a => a.action === action);
@@ -18,11 +23,26 @@ const field = (id, label, control, hint = '') => `<div class="field"><label for=
 
 /** Shown where the original page had a feature that needs data the server does not hold yet. */
 const pending = text => `<p class="micro">${icon('alert', 'mini-icon')} ${text}</p>`;
+const WARD_METHOD = {auto: 'from an imported ward boundary', manual: 'set by a supervisor', unverified: 'unverified'};
 
 function signedOut() {
   staffSession.clear();
   setSession(null);
   navigate('login/official');
+}
+
+function distanceComparison(origGps, repairGps) {
+  if (!origGps || !repairGps || !Number.isFinite(origGps.lat) || !Number.isFinite(origGps.lng) ||
+      !Number.isFinite(repairGps.lat) || !Number.isFinite(repairGps.lng)) {
+    return '';
+  }
+  const d = Math.round(distanceM(origGps, repairGps));
+  const origAcc = Number.isFinite(origGps.accuracy) ? `±${Math.round(origGps.accuracy)} m` : 'accuracy unknown';
+  const repAcc = Number.isFinite(repairGps.accuracy) ? `±${Math.round(repairGps.accuracy)} m` : 'accuracy unknown';
+  if (d > 200) {
+    return `<p class="pill pill-amber" style="margin-top:6px; display:inline-block;">⚠️ Repair photo is ~${d} m from reported location (reported: ${origAcc}, repair: ${repAcc}). Review recommended.</p>`;
+  }
+  return `<p class="micro text-muted" style="margin-top:4px;">Repair location is ~${d} m from reported location (reported: ${origAcc}, repair: ${repAcc}).</p>`;
 }
 
 export async function renderServerCase(root, id) {
@@ -42,7 +62,8 @@ export async function renderServerCase(root, id) {
 
   const solved = resolutionState(r);
   const title = `${r.category} reported by a citizen`;
-  const repairs = r.workOrders.flatMap(w => w.evidence.filter(e => e.phase === 'after').map(e => ({...e, order: w})))
+  const orderRepairs = r.workOrders.flatMap(w => w.evidence.filter(e => e.phase === 'after').map(e => ({...e, order: w})));
+  const repairs = (r.repairEvidence?.length ? r.repairEvidence.map(e => ({...e, order: orderRepairs.find(x => x.evidenceId === e.evidenceId)?.order})) : orderRepairs)
     .sort((a, b) => String(a.uploadedAt).localeCompare(String(b.uploadedAt)));
   const latest = repairs.at(-1);
   const activeOrder = r.workOrders.find(w => ['Open', 'In Progress'].includes(w.status));
@@ -51,11 +72,28 @@ export async function renderServerCase(root, id) {
   const department = r.assignment.department?.name || r.department;
 
   const repairHistory = repairs.length
-    ? `<ol class="history-list">${repairs.slice().reverse().map(e => `<li>
-        <div class="tl-head"><strong>After-repair evidence · ${esc(e.order.team)}</strong><span class="pill">Staff only</span></div>
-        <p class="micro">Work order ${esc(e.order.status.toLowerCase())} · uploaded ${fmtDateTime(e.uploadedAt)}</p>
-        <p>${btn(icon('eye') + '<span>View repair photo</span>', `data-repair="${esc(e.evidenceId)}" data-order="${esc(e.order.id)}"`, 'ghost', 'btn-sm')}</p>
-      </li>`).join('')}</ol>`
+    ? `<ol class="history-list">${repairs.slice().reverse().map(e => {
+        const hasGps = e.gps && Number.isFinite(e.gps.lat) && Number.isFinite(e.gps.lng);
+        const acc = hasGps && Number.isFinite(e.gps.accuracy) ? `±${Math.round(e.gps.accuracy)} m` : '';
+        const src = hasGps ? (e.gps.sourceType === 'exif' ? 'photo EXIF' : (e.gps.source || 'device GPS')) : '';
+        const fixTime = hasGps && e.gps.timestamp ? ` · fix ${fmtDateTime(e.gps.timestamp)}` : '';
+        const captured = e.capturedAt ? `Captured ${fmtDateTime(e.capturedAt)}` : 'Capture time not recorded in the file';
+        const uploaded = e.uploadedAt ? `Uploaded ${fmtDateTime(e.uploadedAt)}` : '';
+        const distWarning = hasGps ? distanceComparison(r.gps, e.gps) : '';
+        return `<li>
+          <div class="tl-head"><strong>After-repair evidence · ${esc(e.order?.team || 'Case repair')}</strong><span class="pill">${r.status === 'Marked Resolved' ? 'Public repair evidence' : 'Staff review'}</span></div>
+          <p class="micro">${e.order ? `Work order ${esc(e.order.status.toLowerCase())} · ` : ''}${uploaded}</p>
+          <div class="geo-caption micro">
+            ${hasGps ? `<strong>${coords(e.gps)}</strong><small>${acc ? `${acc} · ` : ''}${esc(src)}${fixTime}${e.gps.address ? ` · ${esc(e.gps.address)}` : ''}</small>` : '<strong>No GPS metadata</strong><small>Location is not verified from this file.</small>'}
+            <p class="micro" style="margin:2px 0;">${esc(captured)}</p>
+            ${distWarning}
+          </div>
+          <p class="row-actions">
+            ${btn(icon('eye') + '<span>View repair photo</span>', `data-repair="${esc(e.evidenceId)}" data-order="${esc(e.order?.id || '')}"`, 'ghost', 'btn-sm')}
+            ${btn(icon('download') + '<span>Stamped copy</span>', `data-stamp="${esc(e.evidenceId)}" data-order="${esc(e.order?.id || '')}"`, 'ghost', 'btn-sm')}
+          </p>
+        </li>`;
+      }).join('')}</ol>`
     : '<p class="micro">No repair evidence has been uploaded yet.</p>';
 
   const verificationHistory = r.verificationLog.length
@@ -70,18 +108,37 @@ export async function renderServerCase(root, id) {
   const what = r.mediaType === 'video' ? 'video' : 'photo';
   const beforeFigure = r.evidence
     ? `<figure class="evidence-figure" id="figure-before"><figcaption><span>Before · reported issue</span><span class="pill">${r.mediaType === 'video' ? 'Video' : 'Photo'}</span></figcaption>
-        <div class="evidence-empty">${categoryIcon(r.category)}<p><strong>Private evidence</strong></p><p class="micro">Opening it records your name and the time in the access log.</p>
+        <div class="evidence-empty">${categoryIcon(r.category)}<p><strong>${r.shareEvidence ? 'Shared original evidence' : 'Private evidence'}</strong></p><p class="micro">Opening it records your name and the time in the access log.</p>
         ${btn(icon('eye') + `<span>View ${what}</span>`, 'data-load="before" id="staff-view-evidence"', 'primary', 'btn-sm')}</div>
         ${geoBlock(r.gps, 'No GPS metadata for this original')}</figure>`
     : figure({title: 'Before · reported issue', url: null, emptyGeo: 'No GPS metadata for this original', emptyText: 'No evidence has been uploaded for this complaint'});
   const afterFigure = latest
     ? `<figure class="evidence-figure" id="figure-after"><figcaption><span>After · repair evidence</span><span class="pill">Photo</span></figcaption>
-        <div class="evidence-empty">${categoryIcon(r.category)}<p><strong>Latest repair photo</strong></p><p class="micro">Uploaded ${fmtDateTime(latest.uploadedAt)} for ${esc(latest.order.team)}.</p>
+        <div class="evidence-empty">${categoryIcon(r.category)}<p><strong>Latest repair photo</strong></p><p class="micro">Uploaded ${fmtDateTime(latest.uploadedAt)} for ${esc(latest.order?.team || 'this case')}.</p>
         ${btn(icon('eye') + '<span>View photo</span>', 'data-load="after"', 'primary', 'btn-sm')}</div>
-        ${geoBlock(null, 'Location is not read from repair photos')}</figure>`
+        ${geoBlock(latest.gps, 'No GPS metadata supplied for the repair')}${distanceComparison(r.gps, latest.gps)}</figure>`
     : figure({title: 'After · repair evidence', url: null, emptyGeo: 'No GPS metadata supplied for the repair', emptyText: 'No repair evidence yet'});
 
   const transitions = r.allowedActions.filter(a => a.action === 'transition');
+  const hasRepairPhoto = repairs.length > 0;
+  const staffRole = staffSession.get()?.staff?.role || '';
+  const canAttemptResolveWithoutEvidence = !hasRepairPhoto
+    && !transitions.some(t => t.to === 'Marked Resolved')
+    && (staffRole === 'admin'
+      ? !['Marked Resolved', 'Verified Resolved', 'Disputed', 'Provisionally Closed-Unverified'].includes(r.status)
+      : ['In Progress', 'Under Construction', 'Work Completed', 'Verification In Progress', 'On Hold', 'Reopened'].includes(r.status));
+  const statusOptions = [
+    ...transitions.map(t => `<option value="${esc(t.to)}">${esc(t.label || t.to)} → ${esc(t.to)}</option>`),
+    ...(canAttemptResolveWithoutEvidence ? ['<option value="Marked Resolved">Mark resolved → Marked Resolved (requires repair photo)</option>'] : [])
+  ];
+  const roundsHistory = (r.resolutionRounds || []).length
+    ? `<ol class="history-list">${[...r.resolutionRounds].reverse().map(rd => `<li>
+        <div class="tl-head"><strong>Round ${esc(rd.roundNumber)} · ${esc(rd.outcome.replace(/_/g, ' '))}</strong><time datetime="${esc(rd.claimedAt || '')}">${fmtDateTime(rd.claimedAt)}</time></div>
+        <p class="micro">Claimed by ${esc(rd.claimedBy?.displayName || 'Staff')} (${esc(rd.claimedBy?.username || '')}) · Level ${esc(rd.verificationLevel)} · Frozen evidence IDs: ${rd.evidenceIds.length ? rd.evidenceIds.map(id => `<code>${esc(id)}</code>`).join(', ') : 'none'}</p>
+        ${rd.disputeReasonCode ? `<p class="micro">Disputed ${fmtDateTime(rd.disputedAt)} · Reason: <strong>${esc(rd.disputeReasonCode.replace(/_/g, ' '))}</strong>${rd.disputeNote ? ` — ${esc(rd.disputeNote)}` : ''}</p>` : ''}
+        ${rd.supervisorDecision ? `<p class="micro">Supervisor decision (${esc(rd.supervisorDecidedBy?.username || 'supervisor')}): <strong>${esc(rd.supervisorDecision)}</strong> — ${esc(rd.supervisorReason || '')}</p>` : ''}
+      </li>`).join('')}</ol>`
+    : '<p class="micro">No closure rounds claimed yet.</p>';
   const orders = r.workOrders.map(w => `<tr data-work-order="${esc(w.id)}">
       <td>${esc(w.team)}${w.description ? `<small>${esc(w.description)}</small>` : ''}</td>
       <td>${esc(w.status)}${w.overdue ? ' <span class="pill pill-red">Overdue</span>' : ''}<small>${w.dueAt ? `Target ${fmtDate(w.dueAt)}` : 'No target date'}</small></td>
@@ -97,12 +154,32 @@ export async function renderServerCase(root, id) {
       <dl class="meta-list">
         <div><dt>Department</dt><dd>${r.assignment.department ? esc(r.assignment.department.name) : 'Not assigned (triage queue)'}</dd></div>
         <div><dt>Assigned to</dt><dd>${r.assignment.assignee ? `${esc(r.assignment.assignee.displayName)} (${esc(r.assignment.assignee.username)})` : 'Nobody yet'}</dd></div>
+        <div><dt>Ward</dt><dd>${r.ward ? `${esc(r.ward.number)} · ${esc(r.ward.name)} <small>${esc(r.ward.zone.name)} zone · ${esc(WARD_METHOD[r.wardAssignmentStatus])}</small>` : 'Unverified: no ward boundary data, so it is not set automatically'}</dd></div>
+        ${r.priority ? `<div><dt>Priority</dt><dd>${esc(r.priority)}${r.dueAt ? ` · due ${fmtDate(r.dueAt)}` : ''}</dd></div>` : ''}
       </dl>
-      ${transitions.length ? `<form id="case-form" class="stack" novalidate>
-        ${field('case-status', 'Lifecycle status', `<select id="case-status" name="to">${transitions.map(t => `<option value="${esc(t.to)}">${esc(t.label || t.to)} → ${esc(t.to)}</option>`).join('')}</select>`, `Now: ${esc(r.status)}. Only the changes the server allows you are listed.`)}
+      ${can(r, 'set_ward') ? `<form id="ward-form" class="stack mt">
+        <h3>${r.ward ? 'Change ward' : 'Set ward'} <span class="optional">Audited · the reported GPS is kept</span></h3>
+        ${field('case-ward', 'Ward', '<select id="case-ward" required><option value="">Loading your wards…</option></select>')}
+        ${field('case-ward-reason', 'How the ward was confirmed', '<input id="case-ward-reason" required maxlength="500" placeholder="For example: GPS point checked against the ward map">')}
+        <div class="row-actions"><button type="submit" class="btn btn-secondary">${icon('pin')}<span>Save ward</span></button></div>
+      </form>` : ''}
+      ${statusOptions.length ? `<form id="case-form" class="stack" novalidate>
+        ${field('case-status', 'Lifecycle status', `<select id="case-status" name="to">${statusOptions.join('')}</select>`, `Now: ${esc(r.status)}.${!hasRepairPhoto ? ' Repair evidence is required before marking resolved.' : ' Only the changes the server allows you are listed.'}`)}
         ${field('case-explanation', 'Public explanation <span class="optional">Shown in public tracking · required for some changes</span>', '<textarea id="case-explanation" rows="2" maxlength="500" placeholder="What the public should know about this change"></textarea>')}
         <div class="row-actions"><button type="submit" class="btn btn-primary">${icon('check')}<span>Save status change</span></button></div>
-      </form>` : pending('No status change is available to you at this stage.')}
+      </form>` : pending(r.status === 'Disputed' ? 'This closure is contested. Use the supervisor dispute decision panel below.' : 'No status change is available to you at this stage.')}
+      ${can(r, 'decide_dispute') ? `<form id="dispute-decision-form" class="stack mt">
+        <h3>Decide contested dispute</h3>
+        ${field('dispute-decision', 'Decision', '<select id="dispute-decision" required><option value="uphold">Uphold dispute → Reopened (send back for rework)</option><option value="reject">Reject dispute → Marked Resolved (awaiting verification, history kept)</option></select>')}
+        ${field('dispute-reason', 'Reason <span class="optional">Public · preserved with the round</span>', '<textarea id="dispute-reason" rows="2" maxlength="500" required placeholder="Explain the supervisor decision"></textarea>')}
+        <div class="row-actions"><button type="submit" class="btn btn-primary">${icon('scale')}<span>Record decision</span></button></div>
+      </form>` : (r.status === 'Disputed' ? notice('<strong>Contested closure:</strong> requires review by a different supervisor or administrator. The officer who claimed closure cannot decide their own dispute.', 'warn', 'alert', 'mt') : '')}
+      ${can(r, 'provisional_close') ? `<form id="provisional-close-form" class="stack mt">
+        <h3>Silence after confirmation window</h3>
+        <p class="micro">Marks this case <strong>Provisionally Closed-Unverified</strong> with verification <strong>Unconfirmed</strong>. Silence never counts as confirmation or verified resolution.</p>
+        ${field('provisional-reason', 'Reason', '<input id="provisional-reason" maxlength="500" required placeholder="e.g. No citizen response after 7-day confirmation window">')}
+        <div class="row-actions"><button type="submit" class="btn btn-secondary">${icon('clock')}<span>Provisionally close (unverified)</span></button></div>
+      </form>` : ''}
       ${can(r, 'assign') ? `<form id="assign-form" class="stack mt">
         <h3>${r.assignment.department ? 'Reassign' : 'Assign'}</h3>
         ${field('case-department', 'Department', '<select id="case-department" required><option value="">Loading…</option></select>')}
@@ -160,7 +237,7 @@ export async function renderServerCase(root, id) {
     <section class="panel" aria-labelledby="verify-title">
       ${panelHead('Does the repair hold up?', '', 'Separate from official status')}
       <p class="micro">Lifecycle: ${statusPill(r.status)} Verification: ${verificationPill(r.verification)}</p>
-      <p class="micro">${r.status === 'Marked Resolved' ? 'The reporter can confirm or dispute the repair from public tracking with their private claim code.' : 'Citizen confirmation opens after the civic team marks this case resolved.'}</p>
+      <p class="micro">${r.status === 'Marked Resolved' ? 'The reporter can confirm or dispute the repair (with a reason code) from public tracking or My Complaints.' : r.status === 'Disputed' ? 'Closure is disputed and awaiting a supervisor decision.' : r.status === 'Provisionally Closed-Unverified' ? 'No citizen response was received (unconfirmed, not verified). Remains challengeable.' : r.status === 'Verified Resolved' ? 'Level 1 confirmed (submitted repair evidence + complainant confirmation; forensic & neighbourhood checks pending).' : 'Citizen confirmation opens after the civic team marks this case resolved.'}</p>
       <p class="micro mt">Green circles show administrative completion only. A dispute or reinspection keeps the case red on the map.</p>
     </section>
     ${adminPanel}`;
@@ -175,13 +252,30 @@ export async function renderServerCase(root, id) {
     <div class="detail-layout">
       <div class="stack">
         <section class="panel evidence-panel" aria-labelledby="evidence-title">
-          ${panelHead('Before and after', pill(r.verification, r.verification === 'Disputed' ? 'red' : 'neutral'), 'Private evidence')}
-          <p class="micro">Original report and repair evidence stay linked to this case. Geo-tags show the source; a missing tag is stated, not filled in.</p>
-          <div class="evidence-pair" id="staff-evidence-view">${beforeFigure}${afterFigure}</div>
+          ${panelHead('Before and after', pill(r.verification, r.verification === 'Disputed' ? 'red' : 'neutral'), 'Case evidence')}
+          <p class="micro">Original report and repair evidence stay linked to this case. Geo-tags show the source; a missing tag is stated, not filled in. Repair photos are labelled <strong>submitted repair evidence</strong> until forensic checks are implemented.</p>
+          <div class="evidence-pair" id="staff-evidence-view">${beforeFigure}<div class="repair-column">${afterFigure}
+            <div class="repair-toolbar" aria-label="Add after-repair evidence">
+              <button type="button" class="btn btn-secondary" id="case-repair-upload-button">${icon('upload')}<span>Upload repair photo</span></button>
+              <input type="file" id="case-repair-upload" accept="image/jpeg" hidden>
+              ${btn(icon('camera') + '<span>Take repair photo</span>', 'id="case-repair-camera"', 'primary')}
+            </div>
+            <p class="micro">Repair photos become visible to everyone in public tracking when this case is marked resolved (not while disputed or reopened). Original private evidence is never published publicly.</p>
+            <div id="repair-capture-slot"></div><div id="repair-message" role="status" aria-live="polite"></div>
+          </div></div>
+          ${witnessSummaryPanel(r.witnessSummary)}
+          <h3 class="mt">Resolution rounds</h3>
+          ${roundsHistory}
           <h3 class="mt">Repair history</h3>
           ${repairHistory}
           <h3 class="mt">Verification history</h3>
           ${verificationHistory}
+        </section>
+        <section class="panel" id="case-integrity" aria-label="Evidence integrity preliminary checks">
+          ${integrityPanel(r, staffRole)}
+        </section>
+        <section class="panel" id="case-ai" aria-label="AI analysis and repair verification">
+          ${aiSections()}
         </section>
         <section class="panel" aria-labelledby="reviews-title">
           ${panelHead('Community reviews', pill('Not on the server yet'), 'Neighbourhood perspective')}
@@ -195,6 +289,9 @@ export async function renderServerCase(root, id) {
         <section class="panel" aria-labelledby="history-title">
           ${panelHead('Assignment history and audit', '', 'Staff only')}
           ${r.assignmentHistory.length ? `<ol class="history-list">${r.assignmentHistory.slice().reverse().map(h => `<li><div class="tl-head"><strong>${esc(h.department)}${h.assignee ? ` · ${esc(h.assignee)}` : ''}</strong><time datetime="${esc(h.at)}">${fmtDateTime(h.at)}</time></div><p class="micro">${h.reason ? esc(h.reason) : 'No reason given'} · by ${esc(h.by)}</p></li>`).join('')}</ol>` : '<p class="micro">Not assigned yet.</p>'}
+          <h3 class="mt">Ward history</h3>
+          ${r.wardHistory.length ? `<ol class="history-list">${r.wardHistory.slice().reverse().map(h => `<li><div class="tl-head"><strong>${h.to ? `Ward ${esc(h.to)}` : 'No ward'} · ${esc(WARD_METHOD[h.method])}</strong><time datetime="${esc(h.at)}">${fmtDateTime(h.at)}</time></div><p class="micro">${h.from ? `From ward ${esc(h.from)} · ` : ''}${esc(h.reason)}${h.by ? ` · by ${esc(h.by)}` : ''}</p></li>`).join('')}</ol>` : '<p class="micro">No ward decision recorded.</p>'}
+          ${r.allocations.length ? `<h3 class="mt">Allocations</h3><ol class="history-list">${r.allocations.slice().reverse().map(a => `<li><div class="tl-head"><strong>${esc(a.kind === 'reallocated' ? 'Reallocated' : 'Allocated')} to ${esc(a.to.assignee || '—')} · ${esc(a.to.priority || '')}${a.to.dueAt ? ` · due ${fmtDate(a.to.dueAt)}` : ''}</strong><time datetime="${esc(a.at)}">${fmtDateTime(a.at)}</time></div><p class="micro">${a.from.assignee ? `Previously ${esc(a.from.assignee)} · ` : ''}${esc(a.reason)} · by ${esc(a.by)}</p></li>`).join('')}</ol>` : ''}
           <h3 class="mt">Evidence access log</h3>
           <div id="staff-access-log"><p class="micro">${r.evidence ? 'Loading…' : 'No evidence, so no access.'}</p></div>
           <h3 class="mt">Audit trail</h3>
@@ -228,6 +325,7 @@ function wire(root, http, r, latest) {
   };
   const value = id => ($(id)?.value || '').trim();
   wireDuplicates(http, r, run, fail);
+  wireIntegrity(root, http, r, run, fail, token);
 
   // Evidence: fetched only on request; each view is written to the access log by the server.
   const show = async (slotId, load, mediaType, gps, captured, uploaded, label, titleText) => {
@@ -244,23 +342,118 @@ function wire(root, http, r, latest) {
       fail(err, fig.querySelector('.evidence-empty'));
     }
   };
+  // AI analysis and repair verification (app/ai): suggestions for staff, loaded with the staff session.
+  // The before/after viewers use the same staff evidence endpoints, so each view is in the access log.
+  const showInto = async (target, load, evidenceId, alt) => {
+    target.innerHTML = '<p class="micro" role="status">Loading evidence…</p>';
+    try {
+      const blob = await load();
+      if (!target.isConnected) return;
+      const url = objectURL(blob);
+      target.innerHTML = blob.type.startsWith('video/')
+        ? `<video class="receipt-media" controls playsinline src="${url}" aria-label="${esc(alt)}"></video>`
+        : `<img class="receipt-media" src="${url}" alt="${esc(alt)}">`;
+      overlayDetections(target, evidenceId);
+      target.insertAdjacentHTML('beforeend', '<p class="micro">Viewing is recorded in the evidence access log.</p>');
+      loadAccessLog(http, r);
+    } catch (err) {
+      fail(err, target);
+    }
+  };
+  mountAiPanels(http, r, {
+    onError: (err, slot) => fail(err, slot),
+    viewOriginal: (target, evidenceId) => showInto(target, () => http.fetchStaffEvidence(token(), r.id), evidenceId, 'Original evidence'),
+    viewAfter: (target, workOrderId, evidenceId) => showInto(target, () => (workOrderId ? http.fetchWorkOrderEvidence(token(), workOrderId, evidenceId) : http.fetchCaseRepairEvidence(token(), r.id, evidenceId)), evidenceId, 'After-repair evidence')
+  });
+
   root.querySelector('[data-load="before"]')?.addEventListener('click', () => show('figure-before', () => http.fetchStaffEvidence(token(), r.id),
-    r.mediaType, r.gps, r.capturedAt, r.uploadedAt, 'Reported', 'Before · reported issue'));
-  root.querySelector('[data-load="after"]')?.addEventListener('click', () => show('figure-after', () => http.fetchWorkOrderEvidence(token(), latest.order.id, latest.evidenceId),
-    'photo', null, null, latest.uploadedAt, 'Repair', 'After · repair evidence'));
+    r.mediaType, r.gps, r.capturedAt, r.uploadedAt, 'Reported', 'Before — reported issue'));
+  root.querySelector('[data-load="after"]')?.addEventListener('click', () => show('figure-after', () => (latest.order ? http.fetchWorkOrderEvidence(token(), latest.order.id, latest.evidenceId) : http.fetchCaseRepairEvidence(token(), r.id, latest.evidenceId)),
+    'photo', latest.gps, latest.capturedAt, latest.uploadedAt, 'Repair', 'After — repair evidence'));
   root.querySelectorAll('[data-repair]').forEach(b => b.addEventListener('click', async () => {
     try {
-      const blob = await http.fetchWorkOrderEvidence(token(), b.dataset.order, b.dataset.repair);
+      const blob = await (b.dataset.order ? http.fetchWorkOrderEvidence(token(), b.dataset.order, b.dataset.repair) : http.fetchCaseRepairEvidence(token(), r.id, b.dataset.repair));
       openLightbox(objectURL(blob), 'Repair evidence');
       loadAccessLog(http, r);
     } catch (err) { fail(err); }
   }));
+  root.querySelectorAll('[data-stamp]').forEach(b => b.addEventListener('click', async () => {
+    b.setAttribute('disabled', '');
+    try {
+      const evId = b.dataset.stamp;
+      const orderId = b.dataset.order;
+      const blob = await (orderId ? http.fetchWorkOrderEvidence(token(), orderId, evId) : http.fetchCaseRepairEvidence(token(), r.id, evId));
+      const evItem = repairs.find(x => x.evidenceId === evId);
+      const ref = await evidenceRef(blob);
+      const stampedBlob = await renderStampedPhoto(blob, {
+        complaintId: r.id,
+        evidenceRef: ref,
+        includeLocation: true,
+        gps: evItem?.gps || null,
+        address: evItem?.gps?.address || null,
+        capturedAt: evItem?.capturedAt || evItem?.uploadedAt || null
+      });
+      openLightbox(objectURL(stampedBlob), 'Stamped repair evidence');
+      loadAccessLog(http, r);
+    } catch (err) { fail(err); } finally { b.removeAttribute('disabled'); }
+  }));
   if (r.evidence) loadAccessLog(http, r);
+
+  const uploadRepair = async (file, userMeta = null) => {
+    const slot = $('repair-message');
+    const controls = root.querySelectorAll('.repair-toolbar input, .repair-toolbar button');
+    controls.forEach(el => { el.disabled = true; });
+    if (slot) slot.textContent = 'Uploading repair evidence…';
+    try {
+      if (!file || file.type !== 'image/jpeg') throw new Error('Choose a JPEG photo. Use Take repair photo to capture a JPEG.');
+      if (file.size > 20 * 1024 * 1024) throw new Error('Choose a photo smaller than 20 MB.');
+      let meta = userMeta;
+      if (!meta) {
+        const info = await inspectJpegFile(file);
+        meta = {};
+        if (info.gps && Number.isFinite(info.gps.lat) && Number.isFinite(info.gps.lng)) {
+          meta.gps = {lat: info.gps.lat, lng: info.gps.lng, accuracy: null, source: 'EXIF', sourceType: 'gps'};
+        }
+        if (info.captureTime) {
+          meta.capturedAt = info.captureTime;
+        }
+      }
+      await http.uploadCaseRepairEvidence(token(), r.id, file, meta);
+      toast('Repair photo saved. It will be public once the case is marked resolved.', 'success');
+      rerender();
+    } catch (err) {
+      controls.forEach(el => { el.disabled = false; });
+      if (slot?.isConnected) slot.innerHTML = notice(esc(err.message || 'The repair photo could not be uploaded.'), 'error', 'alert');
+    }
+  };
+  $('case-repair-upload-button')?.addEventListener('click', () => $('case-repair-upload').click());
+  $('case-repair-upload')?.addEventListener('change', e => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) uploadRepair(file);
+  });
+  let closeCamera = null;
+  addCleanup(() => closeCamera?.());
+  $('case-repair-camera')?.addEventListener('click', () => {
+    closeCamera?.();
+    closeCamera = mountRepairCapture($('repair-capture-slot'), uploadRepair);
+  });
 
   $('case-form')?.addEventListener('submit', e => {
     e.preventDefault();
     const to = value('case-status');
     run(e.submitter, () => http.transitionComplaint(token(), r.id, {to, expectedStatus: r.status, explanation: value('case-explanation')}), `Status changed to ${to}.`);
+  });
+  $('dispute-decision-form')?.addEventListener('submit', e => {
+    e.preventDefault();
+    const decision = value('dispute-decision');
+    run(e.submitter, () => http.decideDispute(token(), r.id, {decision, reason: value('dispute-reason'), expectedStatus: r.status}),
+      decision === 'uphold' ? 'Dispute upheld; complaint reopened.' : 'Dispute rejected; returned to awaiting verification.');
+  });
+  $('provisional-close-form')?.addEventListener('submit', e => {
+    e.preventDefault();
+    run(e.submitter, () => http.provisionalClose(token(), r.id, {reason: value('provisional-reason'), expectedStatus: r.status}),
+      'Provisionally closed as unverified (Unconfirmed).');
   });
   const departments = $('case-department');
   if (departments) {
@@ -269,6 +462,18 @@ function wire(root, http, r, latest) {
       departments.innerHTML = '<option value="">Choose a department</option>' + list.map(d => `<option value="${esc(d.code)}" ${r.assignment.department?.code === d.code ? 'selected' : ''}>${esc(d.name)}</option>`).join('');
     }).catch(err => fail(err));
   }
+  if ($('ward-form')) {
+    http.supervisorScope(token()).then(scope => {
+      const select = $('case-ward');
+      if (!select?.isConnected) return;
+      select.innerHTML = '<option value="">Choose a ward</option>' + scope.zones.map(z => `<optgroup label="${esc(z.name)} zone">${z.wards.map(w =>
+        `<option value="${w.number}" ${r.ward?.number === w.number ? 'selected' : ''}>${w.number} · ${esc(w.name)}</option>`).join('')}</optgroup>`).join('');
+    }).catch(err => fail(err));
+  }
+  $('ward-form')?.addEventListener('submit', e => {
+    e.preventDefault();
+    run(e.submitter, () => http.setComplaintWard(token(), r.id, {ward: Number(value('case-ward')), reason: value('case-ward-reason')}), 'Ward saved.');
+  });
   $('assign-form')?.addEventListener('submit', e => {
     e.preventDefault();
     run(e.submitter, () => http.assignComplaint(token(), r.id, {department: value('case-department'), assignee: value('case-assignee').toLowerCase() || null,
@@ -299,9 +504,20 @@ function wire(root, http, r, latest) {
     if (to && order) run(e.target.closest('button'), () => http.changeWorkOrder(token(), order.id, {to, expectedStatus: order.status, note: value('wo-note')}),
       `Work order ${to === 'In Progress' ? 'started' : to.toLowerCase()}.`);
   });
-  $('work-orders')?.addEventListener('change', e => {
+  $('work-orders')?.addEventListener('change', async e => {
     const file = e.target.closest('[data-wo-upload]')?.files?.[0];
-    if (file) run(null, () => http.uploadRepairEvidence(token(), e.target.closest('[data-work-order]').dataset.workOrder, file), 'After-repair photo uploaded.');
+    const orderId = e.target.closest('[data-work-order]')?.dataset.workOrder;
+    if (file && orderId) {
+      const info = await inspectJpegFile(file);
+      const meta = {};
+      if (info.gps && Number.isFinite(info.gps.lat) && Number.isFinite(info.gps.lng)) {
+        meta.gps = {lat: info.gps.lat, lng: info.gps.lng, accuracy: null, source: 'EXIF', sourceType: 'gps'};
+      }
+      if (info.captureTime) {
+        meta.capturedAt = info.captureTime;
+      }
+      run(null, () => http.uploadRepairEvidence(token(), orderId, file, meta), 'After-repair photo uploaded.');
+    }
   });
   $('case-load-audit')?.addEventListener('click', async () => {
     const slot = $('case-audit');
@@ -312,6 +528,102 @@ function wire(root, http, r, latest) {
         ? `<ol class="history-list">${entries.map(a => `<li><div class="tl-head"><strong>${esc(a.action.replace(/_/g, ' '))}</strong><time datetime="${esc(a.at)}">${fmtDateTime(a.at)}</time></div><p class="micro">${esc(a.actorType === 'staff' ? `${a.actorName || ''} (${a.actor || ''})` : a.actorType)}</p></li>`).join('')}</ol>`
         : '<p class="micro">No audit entries yet.</p>';
     } catch (err) { fail(err, slot); }
+  });
+}
+
+// ---------- Evidence Integrity Score (Task 3): preliminary checks for human review ----------
+
+const CHECK_TONES = {pass: 'green', warning: 'coral', fail: 'red', not_available: 'neutral'};
+const OUTCOME_TONES = {
+  passes_preliminary_checks: 'green',
+  request_better_evidence: 'coral',
+  flagged_for_human_inspection: 'red',
+  not_assessed_video: 'neutral'
+};
+
+export function integrityPanel(r, staffRole = '') {
+  const assessments = r.integrityAssessments || [];
+  const acks = r.integrityAcknowledgements || [];
+  const unacked = r.unacknowledgedFlags || [];
+  const isSup = ['supervisor', 'admin'].includes(staffRole);
+  if (!assessments.length) {
+    return `${panelHead('Evidence integrity (preliminary checks)', pill('Not assessed yet'), 'Preliminary checks')}
+      <p class="micro">Upload submitted repair evidence to run deterministic preliminary checks. Illustrative prototype weights, not validated forensic probabilities.</p>`;
+  }
+  const latest = assessments[0];
+  const scoreText = latest.overallScore != null ? `${latest.overallScore.toFixed(1)} / 100` : 'N/A';
+  const rows = (latest.checks || []).map(c => {
+    const tone = CHECK_TONES[c.status] || 'neutral';
+    const matches = Array.isArray(c.measurement?.matches) && c.measurement.matches.length
+      ? `<br><span class="micro">Matches: ${c.measurement.matches.map(m => `${esc(m.complaintId)} (${esc(m.evidenceId)}, ${esc(m.matchType)})`).join(', ')}</span>`
+      : '';
+    return `<tr>
+      <th scope="row">${esc(c.name)}</th>
+      <td>${pill(c.status.replace(/_/g, ' '), tone)}</td>
+      <td>${c.originalWeight.toFixed(0)}%</td>
+      <td>${c.availability === 'available' ? `${c.effectiveWeight.toFixed(2)}%` : '—'}</td>
+      <td>${c.score != null ? c.score.toFixed(1) : '—'}</td>
+      <td>${c.availability === 'available' ? c.weightedContribution.toFixed(2) : '—'}</td>
+      <td>${esc(c.explanation)}${matches}</td>
+    </tr>`;
+  }).join('');
+  const flagBoxes = unacked.length
+    ? unacked.map(f => `<div class="notice notice-warn mt" role="note">
+        ${icon('alert', 'notice-icon')}
+        <div>
+          <strong>Flagged for human inspection</strong> · Evidence <code class="code-inline">${esc(f.evidenceId)}</code>${f.roundNumber != null ? ` · Round ${esc(f.roundNumber)}` : ''}
+          <ul>${f.inspectionFlags.map(msg => `<li>${esc(msg)}</li>`).join('')}</ul>
+          ${isSup ? `<form class="stack mt" data-ei-ack="${esc(f.assessmentId)}">
+            <label class="micro" for="ei-note-${esc(f.assessmentId)}">Supervisor acknowledgement note (required before verifying or rejecting dispute)</label>
+            <input id="ei-note-${esc(f.assessmentId)}" maxlength="500" required placeholder="Describe what you inspected and why you are proceeding">
+            <div class="row-actions"><button type="submit" class="btn btn-secondary btn-sm">${icon('check')}<span>Acknowledge flag</span></button></div>
+          </form>` : '<p class="micro mt">A supervisor or admin must acknowledge this flag before verifying or rejecting a dispute.</p>'}
+        </div>
+      </div>`).join('')
+    : '';
+  const history = assessments.length > 1
+    ? `<details class="mt"><summary>Assessment history (${assessments.length} immutable records)</summary>
+        <ol class="history-list mt">${assessments.map(a => `<li><div class="tl-head"><strong>${esc(a.label)}${a.overallScore != null ? ` · ${a.overallScore.toFixed(1)}/100` : ''}</strong><time datetime="${esc(a.assessedAt)}">${fmtDateTime(a.assessedAt)}</time></div>
+          <p class="micro">Assessment <code class="code-inline">${esc(a.assessmentId)}</code> · Evidence <code class="code-inline">${esc(a.evidenceId)}</code> · ${esc(a.algorithmVersion)}${a.eventId ? ` · Event <code class="code-inline">${esc(a.eventId)}</code>` : ''}${a.acknowledged ? ' · Acknowledged' : ''}</p></li>`).join('')}</ol>
+      </details>`
+    : '';
+  const ackList = acks.length
+    ? `<details class="mt"><summary>Supervisor acknowledgements (${acks.length})</summary>
+        <ol class="history-list mt">${acks.map(k => `<li><div class="tl-head"><strong>${esc(k.acknowledgedBy?.displayName || k.acknowledgedBy?.username || 'Supervisor')}</strong><time datetime="${esc(k.acknowledgedAt)}">${fmtDateTime(k.acknowledgedAt)}</time></div>
+          <p class="micro">${esc(k.note)} · Evidence <code class="code-inline">${esc(k.evidenceId)}</code></p></li>`).join('')}</ol>
+      </details>`
+    : '';
+  return `${panelHead('Evidence integrity (preliminary checks)', pill(latest.label, OUTCOME_TONES[latest.outcome] || 'neutral'), 'Preliminary checks')}
+    <p class="micro"><strong>Evidence Integrity Score:</strong> ${esc(scoreText)} · Evidence <code class="code-inline">${esc(latest.evidenceId)}</code> · Algorithm <code class="code-inline">${esc(latest.algorithmVersion)}</code></p>
+    <p class="micro"><em>${esc(latest.disclaimer || 'Illustrative prototype weights, not validated forensic probabilities.')}</em></p>
+    ${flagBoxes}
+    ${rows ? `<div class="table-wrap mt"><table class="data-table"><caption class="sr-only">Evidence integrity checks</caption>
+      <thead><tr><th scope="col">Check</th><th scope="col">Result</th><th scope="col">Original weight</th><th scope="col">Effective weight</th><th scope="col">Score</th><th scope="col">Contribution</th><th scope="col">Explanation</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>` : `<p class="micro mt">${esc(latest.label)} — automated image checks apply only to still JPEG photos.</p>`}
+    <div class="row-actions mt">
+      ${btn(icon('refresh') + '<span>Reassess latest repair evidence</span>', `data-ei-reassess="${esc(latest.evidenceId)}"`, 'secondary', 'btn-sm')}
+    </div>
+    ${history}${ackList}`;
+}
+
+function wireIntegrity(root, http, r, run, fail, token) {
+  const host = root.querySelector('#case-integrity');
+  if (!host) return;
+  host.querySelectorAll('[data-ei-reassess]').forEach(button => {
+    button.addEventListener('click', () => run(button,
+      () => http.reassessEvidenceIntegrity(token(), r.id, button.dataset.eiReassess),
+      'New preliminary evidence assessment recorded.'));
+  });
+  host.querySelectorAll('[data-ei-ack]').forEach(form => {
+    form.addEventListener('submit', e => {
+      e.preventDefault();
+      const assessmentId = form.dataset.eiAck;
+      const note = form.querySelector('input')?.value.trim() || '';
+      if (!note) return;
+      run(e.submitter,
+        () => http.acknowledgeIntegrityFlag(token(), r.id, {assessmentId, note}),
+        'Inspection flag acknowledged.');
+    });
   });
 }
 

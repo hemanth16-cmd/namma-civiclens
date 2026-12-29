@@ -7,6 +7,7 @@ import {locationSourceLabel} from '../presentation.js';
 import {navigate, rerender} from '../router.js';
 import {readFilters} from '../filters.js';
 import {verificationStates, statuses, citizenResponses} from '../services.js';
+import {reportMode} from '../report-gateway.js';
 import {usesServerRecords} from '../server-records.js';
 import {renderServerCase} from './server-case.js';
 
@@ -50,6 +51,7 @@ function figure({title, url, mediaType, gps, emptyGeo, captured, uploaded, label
 export async function renderIssue(root, id) {
   // Server mode, signed-in staff: the same case page, built from the CivicLens server (views/server-case.js).
   if (await usesServerRecords()) return renderServerCase(root, id);
+  if (await reportMode() === 'backend') return navigate('track/' + encodeURIComponent(id));
   const v = viewer();
   const d = await api.detail(id, v);
   if (!d) {
@@ -96,9 +98,9 @@ export async function renderIssue(root, id) {
     : (d.shareEvidence && owner ? notice(`<strong>Shared with signed-in community members.</strong> ${btn('Make private again', 'data-action="share-original" data-share="off"', 'ghost', 'btn-sm')}`, 'info', 'eye') : '');
   const privateNote = !d.shareEvidence && !owner && !admin ? notice('The reporter has not shared the original media or precise location. Community members see the public case, shared repairs and reviews.', 'info', 'lock') : '';
 
-  const citizenActions = !admin && d.status === 'Marked Resolved' && v.role !== 'public'
+  const citizenActions = !admin && ['Marked Resolved', 'Verified Resolved', 'Provisionally Closed-Unverified'].includes(d.status) && v.role !== 'public'
     ? `<div class="response-grid">${citizenResponses.map(r => `<button type="button" class="response-btn" data-action="citizen-response" data-response="${esc(r)}"><strong>${esc(r)}</strong><span>${esc(RESPONSE_COPY[r])}</span></button>`).join('')}</div>`
-    : `<p class="micro">${admin ? 'Admins record verification in the case panel.' : d.status === 'Marked Resolved' ? 'Sign in to respond.' : 'Citizen confirmation opens after the civic team marks this case resolved.'}</p>`;
+    : `<p class="micro">${admin ? 'Admins record verification in the case panel.' : ['Marked Resolved', 'Verified Resolved', 'Provisionally Closed-Unverified'].includes(d.status) ? 'Sign in to respond.' : 'Citizen confirmation opens after the civic team marks this case resolved.'}</p>`;
 
   const adminPanel = admin ? `
     <section class="panel admin-panel" aria-labelledby="admin-title">

@@ -72,6 +72,8 @@ class RateLimitSettings:
     resident_claim_per_complaint: Rule = Rule(10, 3600)
     owner_evidence_per_ip: Rule = Rule(20, 900)     # owner evidence views (claim code or resident account)
     owner_evidence_per_complaint: Rule = Rule(30, 3600)
+    verify_per_ip: Rule = Rule(60, 60)              # GET /complaints/{id}/verify (public hash-chain check)
+    verify_per_complaint: Rule = Rule(120, 60)
     trusted_proxies: tuple = field(default_factory=tuple)
 
     ENV_RULES = {
@@ -97,6 +99,8 @@ class RateLimitSettings:
         "resident_claim_per_complaint": "CIVICLENS_RATE_RESIDENT_CLAIM_COMPLAINT",
         "owner_evidence_per_ip": "CIVICLENS_RATE_OWNER_EVIDENCE_IP",
         "owner_evidence_per_complaint": "CIVICLENS_RATE_OWNER_EVIDENCE_COMPLAINT",
+        "verify_per_ip": "CIVICLENS_RATE_VERIFY_IP",
+        "verify_per_complaint": "CIVICLENS_RATE_VERIFY_COMPLAINT",
     }
 
     @classmethod

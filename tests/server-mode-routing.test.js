@@ -186,3 +186,20 @@ test('a passerby opening a case URL is sent to public tracking', () => {
   assert.deepEqual(serverWorkspaceAccess('issue', {session: null}), {});
   assert.equal(serverModeRoute(['issue', 'NCL-2026-ABC123']), 'track/NCL-2026-ABC123');
 });
+
+test('issueRow links to the SPA hash route and workspace.js never passes map index as href', async () => {
+  const {readFileSync} = await import('node:fs');
+  const {issueRow} = await import('../dist/views/workspace.js');
+  const html = issueRow({
+    id: 'NCL-2026-ABC123',
+    title: 'Potholes reported by a citizen',
+    category: 'Potholes',
+    area: 'Hebbal',
+    status: 'Submitted',
+    verification: 'Pending Verification',
+    reviewCount: 0
+  });
+  assert.match(html, /href="#\/issue\/NCL-2026-ABC123"/);
+  const src = readFileSync(new URL('../dist/views/workspace.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /\.map\(issueRow\)/, 'Array.prototype.map passes the array index as href');
+});

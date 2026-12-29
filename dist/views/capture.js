@@ -11,7 +11,7 @@ import {savePhoto, autoSavePhoto, preferredMethod, saveLabel, readPhotoPrefs, wr
 import {LOGO_SRC, loadLogoImage} from '../brand.js';
 import {camera} from '../camera-service.js';
 import {locator, fixQuality, fixAgeMs, GEO} from '../location-service.js';
-import {submitReport as saveReport, takeServerReceipt, reportMode, serverEvidenceKey, uploadEvidence, uploadState, forgetUpload, notifyAboutReport} from '../report-gateway.js';
+import {submitReport as saveReport, takeServerReceipt, reportMode, aiDisclosure, serverEvidenceKey, uploadEvidence, uploadState, forgetUpload, notifyAboutReport} from '../report-gateway.js';
 import {ApiError, newIdempotencyKey} from '../api-client.js';
 
 const cam = state.camera; // recorder, timer, seconds, mode, holdRecording
@@ -268,6 +268,8 @@ export function renderCapture(root) {
     note.textContent = mode === 'backend'
       ? 'No account is needed to report. Server mode: the report details and then the photo or video are sent to the CivicLens development server. Evidence is stored privately and never shown in public tracking.'
       : 'Reporting is unavailable: the CivicLens API configuration (api-config.json) is invalid.';
+    // Disclose external AI analysis before anything is uploaded, but only when the server says it is on.
+    if (mode === 'backend') aiDisclosure().then(text => { if (text && note.isConnected) note.textContent += ' ' + text; });
   });
 
   addCleanup(() => {
@@ -1112,7 +1114,7 @@ export async function renderReceipt(root, id) {
           <p class="eyebrow">Public reference · share freely</p>
           <h2 id="ref-title">Complaint ID</h2>
           <p class="code-value">${esc(r.id)}</p>
-          <div class="row-actions">${btn(icon('copy') + '<span>Copy ID</span>', `data-copy="${esc(r.id)}"`, 'secondary')}<a class="btn btn-primary" href="#/track/${esc(r.id)}">${icon('search')}<span>Track this issue</span></a></div>
+          <div class="row-actions">${btn(icon('copy') + '<span>Copy ID</span>', `data-copy="${esc(r.id)}"`, 'secondary')}<a class="btn btn-primary" href="#/track/${esc(r.id)}">${icon('search')}<span>Track this issue</span></a><a class="btn btn-ghost" href="#/verify/${esc(r.id)}">${icon('shield')}<span>Resolution receipt</span></a></div>
         </section>
         <section class="card private-card" aria-labelledby="claim-title">
           <p class="eyebrow">Private claim code · keep secret</p>
@@ -1229,7 +1231,7 @@ async function renderServerReceipt(root, {receipt: r, evidenceKept, following = 
           <p class="eyebrow">Public reference · share freely</p>
           <h2 id="ref-title">Complaint ID</h2>
           <p class="code-value">${esc(r.id)}</p>
-          <div class="row-actions">${btn(icon('copy') + '<span>Copy ID</span>', `data-copy="${esc(r.id)}"`, 'secondary')}<a class="btn btn-primary" href="#/track/${esc(r.id)}">${icon('search')}<span>Track this issue</span></a></div>
+          <div class="row-actions">${btn(icon('copy') + '<span>Copy ID</span>', `data-copy="${esc(r.id)}"`, 'secondary')}<a class="btn btn-primary" href="#/track/${esc(r.id)}">${icon('search')}<span>Track this issue</span></a><a class="btn btn-ghost" href="#/verify/${esc(r.id)}">${icon('shield')}<span>Resolution receipt</span></a></div>
         </section>
         <section class="card private-card" aria-labelledby="claim-title">
           <p class="eyebrow">Private claim code · keep secret</p>

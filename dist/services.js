@@ -10,9 +10,23 @@ export const categories = [
   'Potholes', 'Road cracks and damage', 'Garbage accumulation', 'Illegal dumping',
   'Drainage or waterlogging', 'Broken streetlights', 'Damaged footpaths', 'Water leakage', 'Other civic issues'
 ];
-export const statuses = ['Submitted', 'Under Review', 'Assigned', 'In Progress', 'Marked Resolved'];
-export const verificationStates = ['Pending Verification', 'Citizen Confirmed', 'Disputed', 'Reinspection Required'];
+export const statuses = [
+  'Submitted', 'Under Review', 'Assigned', 'In Progress', 'Under Construction',
+  'Work Completed', 'Verification In Progress', 'On Hold', 'Reopened',
+  'Marked Resolved', 'Verified Resolved', 'Disputed', 'Provisionally Closed-Unverified'
+];
+export const verificationStates = ['Pending Verification', 'Citizen Confirmed', 'Disputed', 'Reinspection Required', 'Unconfirmed'];
 export const citizenResponses = ['Appears Resolved', 'Still Present', 'Cannot Confirm'];
+export const disputeReasons = [
+  {code: 'still_unresolved', label: 'Issue still unresolved'},
+  {code: 'incorrect_repair', label: 'Incorrect repair'},
+  {code: 'wrong_location', label: 'Wrong location'},
+  {code: 'issue_returned', label: 'Issue returned'},
+  {code: 'insufficient_evidence', label: 'Insufficient evidence'}
+];
+const DISPUTE_REASON_MAP = Object.fromEntries(disputeReasons.map(r => [r.code, r.label]));
+const CHALLENGEABLE = ['Marked Resolved', 'Verified Resolved', 'Provisionally Closed-Unverified'];
+const VERIFICATION_CONTROLLED = ['Verified Resolved', 'Disputed', 'Provisionally Closed-Unverified'];
 export const DEMO_PASSWORD = 'CivicDemo2026';
 // Citizen evidence limits. They match the backend upload limits (CIVICLENS_MAX_PHOTO_BYTES /
 // CIVICLENS_MAX_VIDEO_BYTES in backend/.env.example), so server mode never accepts a file the API refuses.
@@ -420,11 +434,17 @@ export const api = {
     const all = readAll(), r = find(all, id);
     if (status !== undefined && !statuses.includes(status)) throw new Error('Choose a valid lifecycle status.');
     if (verification !== undefined && !verificationStates.includes(verification)) throw new Error('Choose a valid verification state.');
+    const statusChanged = status !== undefined && status !== r.status;
+    if (statusChanged && VERIFICATION_CONTROLLED.includes(status)) {
+      throw new Error(`Status "${status}" cannot be set directly; use the verification, dispute, or provisional-close workflow.`);
+    }
+    if (statusChanged && status === 'Marked Resolved' && !(r.repairs && r.repairs.length > 0)) {
+      throw new Error('Repair evidence is required before marking resolved.');
+    }
     const now = new Date().toISOString();
     if (team !== undefined) r.team = String(team).trim().slice(0, 120) || null;
     if (due !== undefined) r.due = due || null;
     if (internal !== undefined) r.internal = String(internal).slice(0, 2000);
-    const statusChanged = status !== undefined && status !== r.status;
     if (statusChanged) r.status = status;
     if (verification !== undefined && verification !== r.verification) {
       r.verificationLog.push({id: secureUUID(), date: now, type: 'state', from: r.verification, to: verification, by: 'admin', actor: 'Civic team', note: String(note || '').slice(0, 500)});
@@ -501,24 +521,35 @@ export const api = {
     return r;
   },
 
-  /** Citizen response. Never changes the administrative lifecycle status. */
-  async citizenResponse(viewer, id, response) {
+  /** Citizen response. Disputes move a closure OUT of Marked Resolved into Disputed. */
+  async citizenResponse(viewer, id, response, {reasonCode = 'still_unresolved', note = ''} = {}) {
     if (!viewer?.email) throw new AccessError('Sign in to add your response.');
     if (!citizenResponses.includes(response)) throw new Error('Choose a valid response.');
     await wait();
     const all = readAll(), r = find(all, id);
     const now = new Date().toISOString();
-    const entry = {id: secureUUID(), date: now, type: 'response', response, by: 'citizen', actor: 'Neighbour', note: ''};
+    const cleanNote = String(note || '').trim().slice(0, 500);
+    const entry = {id: secureUUID(), date: now, type: 'response', response, by: 'citizen', actor: 'Neighbour', note: cleanNote};
     if (response === 'Appears Resolved') {
-      if (r.status !== 'Marked Resolved') throw new Error('Citizen confirmation opens after the civic team marks this issue resolved.');
+      if (!['Marked Resolved', 'Provisionally Closed-Unverified'].includes(r.status)) {
+        throw new Error('Citizen confirmation opens after the civic team marks this issue resolved.');
+      }
       entry.from = r.verification; entry.to = 'Citizen Confirmed';
       r.verification = 'Citizen Confirmed';
+      if (r.repairs && r.repairs.length > 0) {
+        r.status = 'Verified Resolved';
+        r.timeline.push({status: 'Verified Resolved', text: 'Repair confirmed by complainant (submitted repair evidence + confirmation; forensic and neighbourhood checks pending).', date: now});
+      }
     } else if (response === 'Still Present') {
-      if (r.status === 'Marked Resolved') {
+      if (CHALLENGEABLE.includes(r.status)) {
+        const code = DISPUTE_REASON_MAP[reasonCode] ? reasonCode : 'still_unresolved';
+        const reasonLabel = DISPUTE_REASON_MAP[code];
         r.recurrence = (r.recurrence || 0) + 1;
         entry.from = r.verification; entry.to = 'Disputed';
+        entry.note = cleanNote ? `${reasonLabel}: ${cleanNote}` : reasonLabel;
         r.verification = 'Disputed';
-        r.timeline.push({status: r.status, text: 'Community report: the issue still appears present after the marked repair.', date: now});
+        r.status = 'Disputed';
+        r.timeline.push({status: 'Disputed', text: `Closure disputed (${reasonLabel}). Reopened for supervisor review.`, date: now});
       }
     }
     r.verificationLog.push(entry);

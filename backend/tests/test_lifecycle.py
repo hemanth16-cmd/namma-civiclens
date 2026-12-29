@@ -28,9 +28,13 @@ def test_every_status_pair_is_either_listed_or_refused():
     for current, to in itertools.product(lc.STATUSES, lc.STATUSES):
         c = case(current)
         if (current, to) in lc.STATUS_TRANSITIONS:
-            lc.check_status_transition(c, ADMIN, to, explanation="because")
+            lc.check_status_transition(c, ADMIN, to, explanation="because", repair_evidence_count=1)
         else:
-            assert violation(lc.check_status_transition, c, ADMIN, to, "because").code == "invalid_transition"
+            assert violation(lc.check_status_transition, c, ADMIN, to, "because", repair_evidence_count=1).code in (
+                "invalid_transition", "dispute_decision_required"
+            )
+    for blocked in lc.VERIFICATION_CONTROLLED_STATUSES:
+        assert violation(lc.check_status_transition, case("In Progress"), ADMIN, blocked, "x", repair_evidence_count=1).code == "invalid_transition"
 
 
 def test_unknown_status_is_a_validation_error():
@@ -52,8 +56,12 @@ def test_explanation_required(current, to):
 def test_assigned_needs_a_department_and_resolution_needs_no_open_work():
     assert violation(lc.check_status_transition, case("Under Review", department=None), ADMIN, "Assigned").code == "department_required"
     assert violation(lc.check_status_transition, case("In Progress"), OFFICIAL, "Marked Resolved", "done",
-                     active_work_orders=1).code == "work_orders_open"
-    lc.check_status_transition(case("In Progress"), OFFICIAL, "Marked Resolved", "done", active_work_orders=0)
+                     active_work_orders=1, repair_evidence_count=1).code == "work_orders_open"
+    err = violation(lc.check_status_transition, case("In Progress"), OFFICIAL, "Marked Resolved", "done",
+                    active_work_orders=0, repair_evidence_count=0)
+    assert err.code == "repair_evidence_required" and err.status == 409
+    assert err.message == "Repair evidence is required before marking resolved."
+    lc.check_status_transition(case("In Progress"), OFFICIAL, "Marked Resolved", "done", active_work_orders=0, repair_evidence_count=1)
 
 
 def test_official_scope():
@@ -81,21 +89,23 @@ def test_expected_state_conflict():
 def test_resolving_again_opens_a_new_verification_round():
     assert lc.verification_after_status(case(verification="Disputed"), "Marked Resolved") == "Pending Verification"
     assert lc.verification_after_status(case(verification="Reinspection Required"), "Marked Resolved") == "Pending Verification"
+    assert lc.verification_after_status(case(verification="Unconfirmed"), "Marked Resolved") == "Pending Verification"
     assert lc.verification_after_status(case(verification="Pending Verification"), "Marked Resolved") is None
     assert lc.verification_after_status(case(verification="Disputed"), "In Progress") is None
 
 
 @pytest.mark.parametrize("status,verification,response,expected", [
-    ("Marked Resolved", "Pending Verification", "Appears Resolved", "Citizen Confirmed"),
-    ("Marked Resolved", "Disputed", "Appears Resolved", "Citizen Confirmed"),
-    ("Marked Resolved", "Citizen Confirmed", "Appears Resolved", None),
-    ("Marked Resolved", "Reinspection Required", "Appears Resolved", None),
-    ("Marked Resolved", "Pending Verification", "Still Present", "Disputed"),
-    ("Marked Resolved", "Citizen Confirmed", "Still Present", "Disputed"),
-    ("Marked Resolved", "Reinspection Required", "Still Present", None),
-    ("In Progress", "Pending Verification", "Still Present", None),
-    ("Marked Resolved", "Pending Verification", "Cannot Confirm", None),
-    ("Submitted", "Pending Verification", "Cannot Confirm", None),
+    ("Marked Resolved", "Pending Verification", "Appears Resolved", ("Verified Resolved", "Citizen Confirmed", None)),
+    ("Provisionally Closed-Unverified", "Unconfirmed", "Appears Resolved", ("Verified Resolved", "Citizen Confirmed", None)),
+    ("Verified Resolved", "Citizen Confirmed", "Appears Resolved", (None, None, None)),
+    ("Marked Resolved", "Reinspection Required", "Appears Resolved", (None, None, None)),
+    ("Marked Resolved", "Pending Verification", "Still Present", ("Disputed", "Disputed", "still_unresolved")),
+    ("Verified Resolved", "Citizen Confirmed", "Still Present", ("Disputed", "Disputed", "still_unresolved")),
+    ("Provisionally Closed-Unverified", "Unconfirmed", "Still Present", ("Disputed", "Disputed", "still_unresolved")),
+    ("Marked Resolved", "Reinspection Required", "Still Present", ("Disputed", "Disputed", "still_unresolved")),
+    ("In Progress", "Pending Verification", "Still Present", (None, None, None)),
+    ("Marked Resolved", "Pending Verification", "Cannot Confirm", (None, None, None)),
+    ("Submitted", "Pending Verification", "Cannot Confirm", (None, None, None)),
 ])
 def test_citizen_verification_rules(status, verification, response, expected):
     assert lc.citizen_verification(case(status, verification), response) == expected
@@ -103,17 +113,21 @@ def test_citizen_verification_rules(status, verification, response, expected):
 
 def test_confirmation_before_resolution_and_unknown_responses_are_refused():
     assert violation(lc.citizen_verification, case("In Progress"), "Appears Resolved").code == "not_resolved"
+    assert violation(lc.citizen_verification, case("Disputed", "Disputed"), "Appears Resolved").code == "not_resolved"
     assert violation(lc.citizen_verification, case("Marked Resolved"), "Fixed!").status == 422
+    assert violation(lc.citizen_verification, case("Marked Resolved"), "Still Present", reason_code="bogus").code == "invalid_reason_code"
+    assert violation(lc.citizen_verification, case("Marked Resolved"), "Appears Resolved", reason_code="still_unresolved").code == "invalid_reason_code"
 
 
-def test_citizen_responses_never_change_status():
-    # citizen_verification returns only a verification value; there is no status output at all.
+def test_citizen_responses_only_produce_valid_states():
     for status, response in itertools.product(lc.STATUSES, lc.CITIZEN_RESPONSES):
         try:
-            result = lc.citizen_verification(case(status), response)
+            new_status, new_verification, reason_code = lc.citizen_verification(case(status), response)
         except RuleViolation:
             continue
-        assert result is None or result in lc.VERIFICATIONS
+        assert new_status is None or new_status in ("Verified Resolved", "Disputed")
+        assert new_verification is None or new_verification in lc.VERIFICATIONS
+        assert reason_code is None or reason_code in lc.DISPUTE_REASON_CODES
 
 
 def test_assignment_rules():
@@ -161,15 +175,15 @@ def test_reinspection_rules():
 
 def test_allowed_actions_match_the_checks():
     """Every transition offered by allowed_actions passes check_status_transition, and vice versa."""
-    for status, staff, dept, wo in itertools.product(lc.STATUSES, (OFFICIAL, SUPERVISOR, ADMIN), (10, None), (0, 1)):
+    for status, staff, dept, wo, rep in itertools.product(lc.STATUSES, (OFFICIAL, SUPERVISOR, ADMIN), (10, None), (0, 1), (0, 1)):
         c = case(status, department=dept)
-        offered = {a["to"] for a in lc.allowed_actions(c, staff, wo) if a["action"] == "transition"}
+        offered = {a["to"] for a in lc.allowed_actions(c, staff, wo, rep) if a["action"] == "transition"}
         for to in lc.STATUSES:
             try:
-                lc.check_status_transition(c, staff, to, "because", wo)
+                lc.check_status_transition(c, staff, to, "because", wo, rep)
                 ok = True
             except RuleViolation:
                 ok = False
-            assert ok == (to in offered), (status, staff["role"], dept, wo, to)
+            assert ok == (to in offered), (status, staff["role"], dept, wo, rep, to)
     assert "assign" not in {a["action"] for a in lc.allowed_actions(case(), OFFICIAL)}
     assert "assign" in {a["action"] for a in lc.allowed_actions(case(), SUPERVISOR)}

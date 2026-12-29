@@ -101,9 +101,111 @@ class VerificationEntry(BaseModel):
     note: str = ""
 
 
+class PublicEvidenceSummary(BaseModel):
+    evidenceId: str
+    phase: Literal["before", "after"]
+    mediaType: str
+    uploadedAt: str
+
+
+class WitnessSummary(BaseModel):
+    """Honest status of the three-witness checks. Task 1 implements evidence-presence validation only."""
+    verificationLevel: Literal[1, 2, 3] = 1
+    repairEvidence: Literal["none", "submitted_unverified"] = "none"
+    citizenConfirmation: Literal["pending", "confirmed", "disputed", "unconfirmed"] = "pending"
+    neighbourhoodVerification: Literal["not_implemented"] = "not_implemented"
+    threeWitnessVerified: bool = False
+    closureState: Literal[
+        "open", "awaiting_verification", "verified_resolved",
+        "disputed", "reopened", "provisionally_closed_unverified",
+    ] = "open"
+    label: str = "Submitted / In progress"
+
+
+class PublicResolutionRound(BaseModel):
+    """Public-safe summary of one resolution round: no staff names, evidence IDs, or personal data."""
+    roundNumber: int
+    verificationLevel: Literal[1, 2, 3]
+    outcome: str
+    claimedAt: str
+    confirmationWindowEndsAt: str | None = None
+    repairEvidenceCount: int
+    citizenResponse: str | None = None
+    disputeReasonCode: str | None = None
+    disputedAt: str | None = None
+    supervisorDecision: Literal["uphold", "reject"] | None = None
+    supervisorReason: str | None = None
+    decidedAt: str | None = None
+
+
+class CitizenIntegritySummary(BaseModel):
+    """Strictly citizen/public-safe summary: no score, weights, GPS, EXIF, or duplicate match IDs."""
+    outcome: Literal["passes_preliminary_checks", "request_better_evidence", "flagged_for_human_inspection", "not_assessed_video"]
+    label: str
+    explanation: str
+    reasons: list[str] = Field(default_factory=list)
+
+
+class IntegrityCheckOut(BaseModel):
+    id: str
+    name: str
+    availability: Literal["available", "not_available"]
+    status: Literal["pass", "warning", "fail", "not_available"]
+    originalWeight: float
+    effectiveWeight: float
+    score: float | None = None
+    weightedContribution: float = 0.0
+    measurement: dict | None = None
+    explanation: str
+    failureReason: str | None = None
+
+
+class IntegrityAcknowledgementOut(BaseModel):
+    ackId: str
+    assessmentId: str
+    evidenceId: str
+    roundNumber: int | None = None
+    acknowledgedBy: "StaffRef"
+    note: str
+    acknowledgedAt: str
+
+
+class IntegrityAssessmentOut(BaseModel):
+    """Full staff/supervisor assessment view. Never returned to citizens or public endpoints."""
+    assessmentId: str
+    complaintId: str
+    evidenceId: str
+    roundNumber: int | None = None
+    eventId: str | None = None
+    algorithmVersion: str
+    outcome: Literal["passes_preliminary_checks", "request_better_evidence", "flagged_for_human_inspection", "not_assessed_video"]
+    label: str
+    overallScore: float | None = None
+    disclaimer: str
+    checks: list[IntegrityCheckOut] = Field(default_factory=list)
+    thresholds: dict = Field(default_factory=dict)
+    inspectionFlags: list[str] = Field(default_factory=list)
+    hasInspectionFlag: bool = False
+    acknowledged: bool = False
+    assessedAt: str
+
+
+class IntegrityAcknowledgeIn(_Strict):
+    assessmentId: Annotated[str, Field(min_length=4, max_length=64)]
+    note: Annotated[str, Field(min_length=1, max_length=500)]
+
+
+class CaseIntegrityReport(BaseModel):
+    complaintId: str
+    assessments: list[IntegrityAssessmentOut] = Field(default_factory=list)
+    acknowledgements: list[IntegrityAcknowledgementOut] = Field(default_factory=list)
+    unacknowledgedFlags: list[IntegrityAssessmentOut] = Field(default_factory=list)
+
+
 class PublicComplaint(BaseModel):
     """Public tracking projection: the same allowlist as api.publicRecord() in dist/services.js.
-    No claim code or hash, owner, precise GPS, media, description or internal fields."""
+    No claim code or hash, owner, precise GPS, storage keys, description, original evidence photos or
+    internal fields. Only public-safe repair media descriptors are included; file access is checked separately."""
 
     id: str
     category: str
@@ -114,6 +216,10 @@ class PublicComplaint(BaseModel):
     updated: str
     timeline: list[TimelineEntry]
     verificationLog: list[VerificationEntry]
+    publicEvidence: list[PublicEvidenceSummary] = Field(default_factory=list)
+    witnessSummary: WitnessSummary = Field(default_factory=WitnessSummary)
+    resolutionRounds: list[PublicResolutionRound] = Field(default_factory=list)
+    integritySummary: CitizenIntegritySummary | None = None
     # Public ID of the complaint this report was merged into as a duplicate (schema 8), else null.
     mergedInto: str | None = None
 
@@ -190,6 +296,7 @@ class StaffEvidenceSummary(BaseModel):
     sha256: str
     capturedAt: str | None
     uploadedAt: str
+    gps: StaffGps | None = None
 
 
 class StaffGps(BaseModel):
@@ -355,7 +462,14 @@ class ReadAllResult(BaseModel):
 # Inputs are strict (unknown fields refused, lengths capped). Outputs are explicit allowlists: the
 # public projection (PublicComplaint above) is unchanged and never includes any of these fields.
 
-Status = Literal["Submitted", "Under Review", "Assigned", "In Progress", "Marked Resolved"]
+Status = Literal[
+    "Submitted", "Under Review", "Assigned", "In Progress", "Under Construction",
+    "Work Completed", "Verification In Progress", "On Hold", "Reopened",
+    "Marked Resolved", "Verified Resolved", "Disputed", "Provisionally Closed-Unverified",
+]
+DisputeReasonCode = Literal[
+    "still_unresolved", "incorrect_repair", "wrong_location", "issue_returned", "insufficient_evidence",
+]
 WorkOrderStatus = Literal["Open", "In Progress", "Completed", "Cancelled"]
 DepartmentCode = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{1,31}$")]
 Username = Annotated[str, Field(pattern=r"^[a-z0-9._-]{3,64}$")]
@@ -389,6 +503,17 @@ class ReinspectionIn(_Strict):
     expectedStatus: Status
 
 
+class DisputeDecisionIn(_Strict):
+    decision: Literal["uphold", "reject"]
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    expectedStatus: Status
+
+
+class ProvisionalCloseIn(_Strict):
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    expectedStatus: Status
+
+
 class WorkOrderIn(_Strict):
     team: Annotated[str, Field(min_length=1, max_length=120)]
     description: Annotated[str, Field(max_length=1000)] = ""
@@ -412,11 +537,22 @@ class WorkOrderChangeIn(_Strict):
 class CitizenResponseIn(_Strict):
     claim: Annotated[str, Field(min_length=1, max_length=100)]
     response: Literal["Appears Resolved", "Still Present", "Cannot Confirm"]
+    reasonCode: DisputeReasonCode | None = None
+    note: Annotated[str, Field(max_length=500)] = ""
+
+
+class ResidentCitizenResponseIn(_Strict):
+    response: Literal["Appears Resolved", "Still Present", "Cannot Confirm"]
+    reasonCode: DisputeReasonCode | None = None
+    note: Annotated[str, Field(max_length=500)] = ""
 
 
 class CitizenResponseOut(BaseModel):
     verification: str
+    status: str
     changed: bool
+    roundNumber: int | None = None
+    disputeReasonCode: str | None = None
 
 
 class DepartmentOut(BaseModel):
@@ -457,6 +593,8 @@ class WorkOrderEvidence(BaseModel):
     byteSize: int
     sha256: str
     uploadedAt: str
+    capturedAt: str | None = None
+    gps: StaffGps | None = None
 
 
 class WorkOrderEvent(BaseModel):
@@ -525,8 +663,241 @@ class MergeOut(BaseModel):
     revertReason: str | None
 
 
+# ---------- Wards, zones and supervisor operations ----------
+
+WardNumber = Annotated[int, Field(ge=1, le=9999)]
+Priority = Literal["low", "normal", "high", "urgent"]
+PublicId = Annotated[str, Field(pattern=r"^NCL-\d{4}-[A-Z0-9]{6}$")]
+
+
+class ZoneRef(BaseModel):
+    number: int | None
+    name: str | None
+
+
+class WardRef(BaseModel):
+    number: int
+    name: str
+    zone: ZoneRef
+
+
+class WardOut(WardRef):
+    active: bool
+    testing: bool
+    hasBoundary: bool
+
+
+class WardHistoryEntry(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    from_: int | None = Field(default=None, alias="from")
+    to: int | None
+    method: Literal["auto", "manual", "unverified"]
+    reason: str
+    gps: dict
+    by: str | None
+    at: str
+
+
+class AllocationSide(BaseModel):
+    department: str | None
+    assignee: str | None
+    priority: str | None
+    dueAt: str | None
+    status: str
+
+
+class AllocationEntry(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    batch: str
+    kind: Literal["allocated", "reallocated"]
+    ward: int | None
+    zone: int | None
+    from_: AllocationSide = Field(alias="from")
+    to: AllocationSide
+    reason: str
+    note: str
+    by: str
+    at: str
+
+
+class WardSetIn(_Strict):
+    ward: WardNumber
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+
+
+class AllocationIn(_Strict):
+    complaints: Annotated[list[PublicId], Field(min_length=1, max_length=100)]
+    department: DepartmentCode | None = None
+    assignee: Username
+    priority: Priority = "normal"
+    dueAt: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")] | None = None  # a local (IST) date
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
+    note: Annotated[str, Field(max_length=2000)] = ""
+
+    @field_validator("dueAt")
+    @classmethod
+    def _real_date(cls, v: str | None) -> str | None:
+        if v is not None:
+            datetime.strptime(v, "%Y-%m-%d")
+        return v
+
+
+class AllocationResult(BaseModel):
+    id: str
+    outcome: Literal["allocated", "reallocated", "unchanged"]
+    allocationId: str | None = None
+    status: str | None = None
+
+
+class AllocationOut(BaseModel):
+    batch: str
+    results: list[AllocationResult]
+    changed: int
+    unchanged: int
+
+
+class ScopeWard(BaseModel):
+    number: int
+    name: str
+    hasBoundary: bool
+
+
+class ScopeZone(BaseModel):
+    number: int
+    name: str
+    wards: list[ScopeWard]
+
+
+class SupervisorScope(BaseModel):
+    role: str
+    cityWide: bool
+    zones: list[ScopeZone]
+    wardCount: int
+
+
+class SupervisorComplaint(BaseModel):
+    id: str
+    title: str
+    category: str
+    area: str
+    status: str
+    verification: str
+    department: str
+    received: str
+    ageDays: int
+    priority: str | None
+    dueAt: str | None
+    overdue: bool
+    integrityFlagged: bool = False
+    ward: WardRef | None
+    wardAssignmentStatus: str
+    assignee: StaffRef | None
+    gps: dict
+
+
+class SupervisorComplaintList(BaseModel):
+    items: list[SupervisorComplaint]
+    total: int
+    limit: int
+    offset: int
+
+
+class Counts(BaseModel):
+    total: int
+    open: int
+    resolved: int
+    pendingVerification: int
+    overdue: int
+
+
+class CategoryCounts(Counts):
+    category: str
+
+
+class ZoneCounts(Counts):
+    number: int
+    name: str
+    wards: int
+
+
+class WardCounts(Counts):
+    number: int
+    name: str
+    active: bool
+    testing: bool
+    zone: ZoneRef
+
+
+class StatusCount(BaseModel):
+    status: str
+    count: int
+
+
+class ClosureSummary(BaseModel):
+    markedResolvedAwaitingVerification: int = 0
+    verifiedResolved: int = 0
+    disputed: int = 0
+    reopened: int = 0
+    provisionallyClosedUnverified: int = 0
+    flaggedEvidence: int = 0
+
+
+class SupervisorDashboard(BaseModel):
+    level: Literal["city", "zone", "ward"]
+    cityWide: bool
+    zone: int | None
+    ward: int | None
+    today: str
+    totals: Counts
+    unverifiedWard: Counts | None
+    closureSummary: ClosureSummary = Field(default_factory=ClosureSummary)
+    byStatus: list[StatusCount]
+    byCategory: list[CategoryCounts]
+    byZone: list[ZoneCounts]
+    byWard: list[WardCounts]
+
+
+class AssignableStaff(BaseModel):
+    username: str
+    displayName: str
+    role: str
+    departments: list[str]
+
+
+class ResolutionEventOut(BaseModel):
+    eventId: str
+    eventType: str
+    actorType: str
+    actor: StaffRef | None = None
+    reasonCode: str | None = None
+    note: str = ""
+    details: dict = Field(default_factory=dict)
+    createdAt: str
+
+
+class StaffResolutionRound(PublicResolutionRound):
+    roundId: str
+    claimedBy: StaffRef
+    claimExplanation: str = ""
+    evidenceIds: list[str] = Field(default_factory=list)
+    disputeNote: str = ""
+    supervisorDecidedBy: StaffRef | None = None
+    neighbourhoodConfirmations: int = 0
+    events: list[ResolutionEventOut] = Field(default_factory=list)
+
+
 class StaffCase(StaffComplaint):
     """StaffComplaint plus management data. Internal notes and staff names appear only here."""
+    repairEvidence: list[StaffEvidenceSummary] = Field(default_factory=list)
+    witnessSummary: WitnessSummary = Field(default_factory=WitnessSummary)
+    resolutionRounds: list[StaffResolutionRound] = Field(default_factory=list)
+    integrityAssessments: list[IntegrityAssessmentOut] = Field(default_factory=list)
+    integrityAcknowledgements: list[IntegrityAcknowledgementOut] = Field(default_factory=list)
+    unacknowledgedFlags: list[IntegrityAssessmentOut] = Field(default_factory=list)
     version: int
     merges: list[MergeOut] = []
     assignment: AssignmentOut
@@ -534,6 +905,12 @@ class StaffCase(StaffComplaint):
     workOrders: list[WorkOrderOut]
     notes: list[StaffNoteOut]
     allowedActions: list[AllowedAction]
+    ward: WardOut | None = None
+    wardAssignmentStatus: Literal["auto", "manual", "unverified"] = "unverified"
+    priority: Priority | None = None
+    dueAt: str | None = None
+    wardHistory: list[WardHistoryEntry] = []
+    allocations: list[AllocationEntry] = []
 
 
 class AuditEntry(BaseModel):
@@ -596,9 +973,21 @@ class OwnerGps(BaseModel):
     address: str | None = None
 
 
+class OwnerEvidence(BaseModel):
+    """Evidence metadata for the complaint's owner. The file itself is fetched with the resident session from
+    GET /residents/me/complaints/{id}/evidence/{evidenceId}; never a storage key, path or public URL."""
+    evidenceId: str
+    role: Literal["original", "repair"]
+    mediaType: str
+    contentType: str
+    byteSize: int
+    capturedAt: str | None
+    uploadedAt: str
+
+
 class ResidentComplaint(BaseModel):
-    """A complaint as its owning resident sees it: the public fields plus the resident's own description
-    and location. Never the claim code or hash, upload tokens, staff notes, assignees or storage keys."""
+    """A complaint as its owning resident sees it: the public fields plus the resident's own description,
+    location and evidence list. Never the claim code or hash, upload tokens, staff notes, assignees or storage keys."""
     id: str
     title: str
     category: str
@@ -617,6 +1006,10 @@ class ResidentComplaint(BaseModel):
     ownedAt: str | None
     timeline: list[TimelineEntry]
     verificationLog: list[VerificationEntry]
+    evidence: list[OwnerEvidence] = []
+    witnessSummary: WitnessSummary = Field(default_factory=WitnessSummary)
+    resolutionRounds: list[PublicResolutionRound] = Field(default_factory=list)
+    integritySummary: CitizenIntegritySummary | None = None
 
 
 class ResidentComplaintList(BaseModel):
@@ -641,6 +1034,7 @@ class ResidentPreferences(_Strict):
     updates: bool = True
     verification: bool = True
     hotspots: bool = False
+
 
 
 # ---------- Duplicate detection (schema 8) ----------
@@ -725,3 +1119,50 @@ class PublicComplaintList(BaseModel):
     limit: int
     offset: int
     facets: CommunityFacets
+
+
+# ---------- Hash-chained Resolution Receipt verification (Task 2) ----------
+
+class LedgerEventOut(BaseModel):
+    """Public allowlisted representation of one verified event in the append-only hash chain.
+    Never exposes names, emails, phone numbers, GPS, raw notes, staff usernames or private URLs."""
+    seq: int
+    eventId: str
+    eventType: str
+    storedEventType: str
+    actorRole: str
+    roundNumber: int | None = None
+    reasonCode: str | None = None
+    timestamp: str
+    previousHash: str | None = None
+    hash: str
+    metadata: dict = Field(default_factory=dict)
+
+
+class VerificationFailureOut(BaseModel):
+    eventId: str | None = None
+    seq: int | None = None
+    reason: str
+    expectedPrevHash: str | None = None
+    storedHash: str | None = None
+    recomputedHash: str | None = None
+
+
+class ResolutionReceiptVerification(BaseModel):
+    """Public cryptographic verification response for GET /api/v1/complaints/{id}/verify."""
+    complaintId: str
+    verified: bool
+    chainStatus: Literal["verified", "verified_from_boundary", "tampered", "legacy_unhashed"]
+    hashAlgorithm: Literal["SHA-256"] = "SHA-256"
+    hashVersion: int = 1
+    verifiedAt: str
+    status: str
+    verification: str
+    verifiedEvents: int
+    totalEvents: int
+    legacyUnverifiedEvents: int = 0
+    legacyHistoryPresent: bool = False
+    legacyNotice: str | None = None
+    claim: str
+    failure: VerificationFailureOut | None = None
+    events: list[LedgerEventOut] = Field(default_factory=list)
